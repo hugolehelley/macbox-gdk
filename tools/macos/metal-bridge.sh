@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 23
+#define ABI 24
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -102,7 +102,7 @@ static u64 residency_recent_removed;
 static NSString *const WRAP_LABEL = @"wrap";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
-static _Atomic u64 res_rh_cnt, res_rh_bytes;
+static _Atomic u64 res_rh_cnt, res_rh_bytes, res_place_rt_bytes;
 static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
@@ -2809,6 +2809,10 @@ static NTSTATUS release_handle(void *p)
             if ([object conformsToProtocol:@protocol(MTLTexture)]) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
+            } else if ([object conformsToProtocol:@protocol(MTLHeap)]) {
+                atomic_fetch_sub(&res_rh_cnt, 1);
+                atomic_fetch_sub(&res_rh_bytes, sz);
+                atomic_fetch_sub(&res_place_rt_bytes, sz);
             } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
                     is_wrap = 1;
@@ -6917,7 +6921,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 
 static void tex_heap_used_bytes(u64 *th_out, u64 *rh_out)
 {
-    u64 th = 0, rh = 0;
+    u64 th = 0, rh = atomic_load(&res_place_rt_bytes);
     os_unfair_lock_lock(&tex_heap_lock);
     for (id<MTLHeap> h in tex_heaps) th += (u64)h.usedSize;
     for (id<MTLHeap> h in tex_heaps_small) th += (u64)h.usedSize;
@@ -6931,6 +6935,9 @@ static void tex_heap_used_bytes(u64 *th_out, u64 *rh_out)
 static void heap_pool_usage(u64 used[3], u64 size[3])
 {
     for (int k = 0; k < 3; k++) used[k] = size[k] = 0;
+    u64 place_rt = atomic_load(&res_place_rt_bytes);
+    used[1] += place_rt;
+    size[1] += place_rt;
     os_unfair_lock_lock(&tex_heap_lock);
     for (id<MTLHeap> h in tex_heaps) {
         used[0] += (u64)h.usedSize;
@@ -7050,30 +7057,45 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     return t;
 }
 
-// 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
+// 9: a texture, made resident (or placed at `heap_offset` inside placement
+// `heap` when `heap != 0`). `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, heap, heap_offset, ok, handle, resource_id; };
+
+static MTLTextureDescriptor *fill_texture_desc(const struct texture_args *a)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = (MTLTextureType)a->type;
+    d.pixelFormat = (MTLPixelFormat)a->format;
+    d.width = a->width;
+    d.height = a->height;
+    d.depth = a->depth ? a->depth : 1;
+    d.arrayLength = a->layers ? a->layers : 1;
+    d.mipmapLevelCount = a->levels ? a->levels : 1;
+    d.sampleCount = a->samples ? a->samples : 1;
+    d.usage = (MTLTextureUsage)a->usage;
+    d.storageMode = (MTLStorageMode)a->storage;
+    d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    return d;
+}
 
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
     @autoreleasepool {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
-        d.textureType = (MTLTextureType)a->type;
-        d.pixelFormat = (MTLPixelFormat)a->format;
-        d.width = a->width;
-        d.height = a->height;
-        d.depth = a->depth ? a->depth : 1;
-        d.arrayLength = a->layers ? a->layers : 1;
-        d.mipmapLevelCount = a->levels ? a->levels : 1;
-        d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
-        d.storageMode = (MTLStorageMode)a->storage;
-        d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
-        d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        MTLTextureDescriptor *d = fill_texture_desc(a);
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        if (a->heap) {
+            id<MTLHeap> h = (__bridge id<MTLHeap>)(void *)(uintptr_t)a->heap;
+            if (h) {
+                t = [h newTextureWithDescriptor:d offset:(NSUInteger)a->heap_offset];
+                if (!t) return 0;
+                pooled = 1;
+            }
+        }
+        if (!t && a->storage == MTLStorageModePrivate) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
@@ -7869,6 +7891,56 @@ static NTSTATUS watch_op(void *p)
     return 0;
 }
 
+// 23: returns Metal's `heapTextureSizeAndAlignWithDescriptor:` for a private
+// texture descriptor so the caller can pack aliased resources at exact offsets.
+struct tex_size_align_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, size, align, ok; };
+static NTSTATUS tex_size_align(void *p)
+{
+    struct tex_size_align_args *a = p;
+    @autoreleasepool {
+        struct texture_args ta = {
+            .type = a->type, .format = a->format, .width = a->width, .height = a->height,
+            .depth = a->depth, .layers = a->layers, .levels = a->levels, .samples = a->samples,
+            .usage = a->usage, .storage = a->storage,
+        };
+        MTLTextureDescriptor *d = fill_texture_desc(&ta);
+        MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
+        if (sa.size == 0 || sa.align == 0) return 0;
+        a->size = (u64)sa.size;
+        a->align = (u64)sa.align;
+        a->ok = 1;
+    }
+    return 0;
+}
+
+// 24: allocates a private `MTLHeapTypePlacement` heap of `size` bytes for
+// explicit-offset aliased render/UAV targets, made resident.
+struct placement_heap_args { u64 size, ok, handle, allocated; };
+static NTSTATUS make_placement_heap(void *p)
+{
+    struct placement_heap_args *a = p;
+    @autoreleasepool {
+        if (!device || a->size == 0) return 0;
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = (NSUInteger)a->size;
+        id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        if (!h) return 0;
+        u64 alloc_sz = (u64)h.allocatedSize;
+        make_resident(h);
+        atomic_fetch_add(&res_rh_cnt, 1);
+        atomic_fetch_add(&res_rh_bytes, alloc_sz);
+        atomic_fetch_add(&res_place_rt_bytes, alloc_sz);
+        a->allocated = alloc_sz;
+        a->handle = hand_out(h);
+        a->ok = 1;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7893,6 +7965,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     rt_prebuild,
     rt_build,
     watch_op,
+    tex_size_align,
+    make_placement_heap,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

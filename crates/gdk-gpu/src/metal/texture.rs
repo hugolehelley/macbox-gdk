@@ -144,6 +144,8 @@ pub(crate) struct MetalTexture {
     /// Set once removed from `TEXTURES` (evicted, forgotten, or replaced by a
     /// remade texture) so cached descriptor entries never hand out stale handles.
     evicted: AtomicBool,
+    /// Shared `MTLHeapTypePlacement` backing this target when packed in an alias pool.
+    placement_heap: Option<Arc<super::poolheap::PlacementHeap>>,
 }
 
 #[derive(Default)]
@@ -296,13 +298,15 @@ pub(crate) fn evict_unused(frame: u64) {
         (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
     let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
-        let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
+        let (mut lb, mut ub, mut tb) = (0u64, 0u64, PLACED_TARGET_BYTES.load(Ordering::Relaxed));
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for t in m.values() {
                 if t.target {
-                    tb += t.est_bytes;
+                    if t.placement_heap.is_none() {
+                        tb += t.est_bytes;
+                    }
                     continue;
                 }
                 if t.live_slots.load(Ordering::Acquire) > 0 {
@@ -347,7 +351,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 let lu = t.last_used.load(Ordering::Relaxed);
                 let ls = t.live_slots.load(Ordering::Acquire);
                 if t.target {
-                    if want_target {
+                    if want_target && t.placement_heap.is_none() {
                         target_all.push((lu, k, t.memory, t.est_bytes, ls));
                     }
                 } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
@@ -1592,6 +1596,79 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+/// Bytes currently wired in shared `MTLHeapTypePlacement` alias-pool heaps.
+static PLACED_TARGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn add_target_bytes(bytes: u64) {
+    PLACED_TARGET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn sub_target_bytes(bytes: u64) {
+    PLACED_TARGET_BYTES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(bytes)))
+        .ok();
+}
+
+/// Computes the exact Metal `TextureArgs` for a private render/depth/UAV target
+/// (`base_mip = 0`, `more = 0`) so alias-pool packing matches `make()` identically.
+pub(crate) fn target_texture_args(desc: &ResourceDesc) -> Option<TextureArgs> {
+    let raw_format = pixel(desc);
+    if raw_format == mtl::INVALID {
+        return None;
+    }
+    let samples = desc.sample_count.max(1);
+    let format = if raw_format == mtl::RGB9E5_FLOAT && samples == 1 { mtl::R32_UINT } else { raw_format };
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    let kind = match desc.dimension {
+        TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_1D => kind::TWO,
+        TEXTURE_2D if samples > 1 && layers > 1 => kind::TWO_MULTISAMPLE_ARRAY,
+        TEXTURE_2D if samples > 1 => kind::TWO_MULTISAMPLE,
+        TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_2D => kind::TWO,
+        TEXTURE_3D => kind::THREE,
+        _ => return None,
+    };
+    let rt_compress = rt_compress_on();
+    let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    if !target {
+        return None;
+    }
+    let upfront_write = if samples == 1
+        && ((!rt_compress && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
+        && format::shader_writable(format)
+    {
+        2
+    } else {
+        0
+    };
+    let mut usage = usage_for(desc) | upfront_write;
+    if !format::shader_writable(format) {
+        usage &= !2;
+    }
+    let mips = crate::resource::mip_count(desc);
+    let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
+    Some(TextureArgs {
+        kind,
+        format,
+        width: desc.width.max(1),
+        height: u64::from(desc.height.max(1)),
+        depth: u64::from(depth),
+        layers: u64::from(layers),
+        levels: u64::from(mips.max(1)),
+        samples: u64::from(samples),
+        usage,
+        storage: 2,
+        ..Default::default()
+    })
+}
+
+#[inline]
+fn rt_compress_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_RT_COMPRESS").ok().as_deref() == Some("1"))
+}
+
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
 /// render target for render targets and depth, shader write for unordered
 /// access.
@@ -1640,10 +1717,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     // With `MACBOX_METAL_RT_COMPRESS=1`, omit speculative ShaderWrite on pure
     // render targets (keeping it for UNORDERED and RGB9E5) so Apple7-9 GPUs
     // retain lossless TBDR render-target compression.
-    let rt_compress = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("MACBOX_METAL_RT_COMPRESS").ok().as_deref() == Some("1"))
-    };
+    let rt_compress = rt_compress_on();
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
         && ((!rt_compress && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
@@ -1697,7 +1771,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     let alloc_width = (desc.width >> base_mip).max(1);
     let alloc_height = (u64::from(desc.height.max(1)) >> base_mip).max(1);
     let alloc_levels = u64::from(mips.saturating_sub(base_mip).max(1));
-    let made = m.texture(TextureArgs {
+    let mut tex_args = TextureArgs {
         kind,
         format,
         width: alloc_width,
@@ -1710,7 +1784,24 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
         ..Default::default()
-    })?;
+    };
+    let mut placement_heap = None;
+    let made = if target && base_mip == 0
+        && let Some((ph, offset)) = super::poolheap::place(memory, &tex_args)
+    {
+        tex_args.heap = ph.handle();
+        tex_args.heap_offset = offset;
+        if let Some(placed) = m.texture(tex_args) {
+            placement_heap = Some(ph);
+            placed
+        } else {
+            tex_args.heap = 0;
+            tex_args.heap_offset = 0;
+            m.texture(tex_args)?
+        }
+    } else {
+        m.texture(tex_args)?
+    };
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -1749,6 +1840,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
+        placement_heap,
     })
 }
 
@@ -2214,6 +2306,7 @@ impl MetalTexture {
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),
+                        placement_heap: None,
                     }));
                 }
                 tracing::info!(

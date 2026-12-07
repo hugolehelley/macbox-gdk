@@ -242,6 +242,18 @@ pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physic
 #[cfg(windows)]
 pub fn metal_physical_reserved(base: usize, len: usize) {
     watch::metal_physical_reserved(base, len);
+    metal::poolheap::reserved(base, len);
+}
+
+/// Callback reporting the 64 KiB physical pages mapped in `[from, to)` for
+/// Metal `MTLHeapTypePlacement` alias-pool packing.
+#[cfg(windows)]
+pub use metal::poolheap::MappedPages;
+
+/// Registers the `xmem` physical-page mapping query used by Metal alias-pool packing.
+#[cfg(windows)]
+pub fn register_mapped_pages(f: MappedPages) {
+    metal::poolheap::register_mapped_pages(f);
 }
 
 /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
@@ -262,6 +274,7 @@ pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, 
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {
     watch::metal_physical_released(base);
+    metal::poolheap::released(base);
 }
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
@@ -302,6 +315,7 @@ pub fn metal_memory_unmapping(at: usize, len: usize) {
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     if metal::on() && at != 0 {
+        metal::poolheap::remapped(at, len);
         metal::memory::unwrap_deferred(at, len)
     } else {
         None
@@ -312,6 +326,9 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     if metal::on() && !ranges.is_empty() {
+        for &(at, len) in ranges {
+            metal::poolheap::remapped(at, len);
+        }
         metal::memory::unwrap_deferred_batch(ranges)
     } else {
         None

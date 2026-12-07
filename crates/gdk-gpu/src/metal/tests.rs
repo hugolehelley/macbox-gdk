@@ -2665,3 +2665,67 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
         m.release(handle);
     }
 }
+
+/// Two private render targets placed at offset 0 of one `MTLHeapTypePlacement`
+/// heap alias cleanly across a render-pass + barrier handoff on Metal hardware.
+#[test]
+fn placement_heap_aliases_two_render_targets_with_barrier() {
+    let Some(m) = bridge("placement_heap_aliases_two_render_targets_with_barrier") else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let base_desc = TextureArgs {
+        kind: texture::kind::TWO,
+        format: format::mtl::RGBA8_UNORM,
+        width: u64::from(w),
+        height: u64::from(h),
+        levels: 1,
+        samples: 1,
+        usage: 1 | 4 | 0x10,
+        storage: 2,
+        ..Default::default()
+    };
+    let (size, align) = m.texture_size_align(&base_desc).expect("heapTextureSizeAndAlign");
+    assert!(size > 0 && align > 0);
+    let heap_size = size.next_multiple_of(align.max(64 << 10));
+    let (heap, allocated) = m.placement_heap(heap_size).expect("MTLHeapTypePlacement");
+    assert!(allocated >= size);
+
+    let mut placed_desc = base_desc;
+    placed_desc.heap = heap;
+    placed_desc.heap_offset = 0;
+    let tex_a = m.texture(placed_desc).expect("aliased target A at offset 0");
+    let tex_b = m.texture(placed_desc).expect("aliased target B at offset 0");
+
+    let memory = Memory::new(1 << 20);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let (row, image) = (u64::from(w) * 4, u64::from(w) * 4 * u64::from(h));
+    const BACK: u64 = 0x4_0000;
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    let red = (stream::Attachment { texture: tex_a.handle, load: 1, store: 0, ..Default::default() }, [1.0, 0.0, 0.0, 1.0]);
+    let green = (stream::Attachment { texture: tex_b.handle, load: 1, store: 0, ..Default::default() }, [0.0, 1.0, 0.0, 1.0]);
+    s.pass(&[red], None, None, (w, h), 1, 1);
+    s.end_pass();
+    s.barrier();
+    s.download(tex_a.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, image);
+    s.barrier();
+    s.pass(&[green], None, None, (w, h), 1, 1);
+    s.end_pass();
+    s.barrier();
+    s.download(tex_b.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, BACK, row, image);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), errors_before, "aliased placement-heap passes made GPU errors");
+
+    let words = memory.words();
+    let texels = (w * h) as usize;
+    let back = (BACK / 4) as usize;
+    assert!(words[..texels].iter().all(|&x| x == 0xff00_00ff), "target A read back red");
+    assert!(words[back..back + texels].iter().all(|&x| x == 0xff00_ff00), "target B read back green");
+
+    for handle in [tex_a.handle, tex_b.handle, wrapped.handle, heap] {
+        m.release(handle);
+    }
+}
