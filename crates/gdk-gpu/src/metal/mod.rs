@@ -12,6 +12,7 @@ pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
+pub(crate) mod poolheap;
 pub(crate) mod queue;
 pub(crate) mod rt;
 pub(crate) mod stream;
@@ -28,8 +29,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PlacementHeapArgs, PresentArgs, ReleaseArgs,
+    SubmitArgs, TexSizeAlignArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -307,6 +308,34 @@ impl Metal {
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
+    }
+
+    /// Queries Metal's `(size, align)` for placing a private texture inside an `MTLHeapTypePlacement`.
+    pub(crate) fn texture_size_align(&self, desc: &TextureArgs) -> Option<(u64, u64)> {
+        let mut a = TexSizeAlignArgs {
+            kind: desc.kind,
+            format: desc.format,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth,
+            layers: desc.layers,
+            levels: desc.levels,
+            samples: desc.samples,
+            usage: desc.usage,
+            storage: desc.storage,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::TextureSizeAlign, &mut a) };
+        (a.ok != 0 && a.size > 0 && a.align > 0).then_some((a.size, a.align))
+    }
+
+    /// Allocates a private `MTLHeapTypePlacement` heap of at least `size` bytes, returning `(handle, allocated_bytes)`.
+    pub(crate) fn placement_heap(&self, size: u64) -> Option<(Handle, u64)> {
+        let mut a = PlacementHeapArgs { size, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::PlacementHeap, &mut a) };
+        (a.ok != 0 && a.handle != 0).then_some((a.handle, a.allocated))
     }
 
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and

@@ -2042,7 +2042,41 @@ pub(crate) fn virtual_free_module() -> HleModule {
     }
 }
 
+/// Non-blocking snapshot of mapped 64 KiB physical pages inside `[from, to)`
+/// in ascending virtual-address order, for Metal `MTLHeapTypePlacement`
+/// alias-pool packing. Returns `false` if `PHYSICAL` is locked.
+#[cfg(windows)]
+fn mapped_pages_in(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    let Ok(physical) = PHYSICAL.try_lock() else {
+        return false;
+    };
+    let start_view = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|&(&vstart, &(vlen, _))| vstart.saturating_add(vlen) > from)
+        .map(|(&vstart, _)| vstart)
+        .unwrap_or(from);
+    for (&vstart, &(vlen, ref slice)) in physical.views.range(start_view..to) {
+        let vend = vstart.saturating_add(vlen).min(to);
+        let lo = vstart.max(from & !(PAGE - 1));
+        if lo >= vend {
+            continue;
+        }
+        let mut va = lo;
+        while va < vend {
+            let k = (va - vstart) / PAGE;
+            let (sec, idx) = slice.key(k);
+            out.push((va, [sec, idx]));
+            va = va.saturating_add(PAGE);
+        }
+    }
+    true
+}
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    gdk_gpu::register_mapped_pages(mapped_pages_in);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

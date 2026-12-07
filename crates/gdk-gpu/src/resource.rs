@@ -2445,6 +2445,15 @@ fn hand_out_resource(
             .insert(at);
         let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
         map.entry(resource.data() as u64).or_default().push(at);
+        const WRITTEN: u32 = 0x7; // render target, depth, unordered access
+        if matches!(resource.backing, Backing::Address(_))
+            && desc.flags & WRITTEN != 0
+            && let Some(fp) = footprint(&desc)
+        {
+            let addr = resource.data() as usize;
+            let end = addr.saturating_add(fp.size as usize);
+            crate::metal::poolheap::member(at, addr, end, desc);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2572,6 +2581,9 @@ impl Drop for Resource {
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension != BUFFER {
+            if matches!(self.backing, Backing::Address(_)) {
+                crate::metal::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, self.data() as usize);
+            }
             LIVE_TEXTURES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

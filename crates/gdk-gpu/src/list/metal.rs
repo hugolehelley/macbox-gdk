@@ -3314,14 +3314,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             }
             TEXTURE_GROUP => {
+                const LAYOUT_UNDEFINED: u32 = 0xffff_ffff;
                 // SAFETY: `g.count` 64-byte `D3D12_TEXTURE_BARRIER` entries.
                 let tbs = unsafe { std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize) };
                 for tb in tbs {
-                    if tb.sync_before == 0 || tb.sync_after == 0 {
-                        continue;
-                    }
-                    if pure_read(tb.access_before) && pure_read(tb.access_after) {
-                        continue;
+                    let alias_handoff = crate::metal::poolheap::enabled()
+                        && (tb.layout_before == LAYOUT_UNDEFINED || tb.layout_after == LAYOUT_UNDEFINED);
+                    if alias_handoff {
+                        global_barrier = true;
+                        needs_compute_barrier = true;
+                        needs_render_barrier = true;
+                    } else {
+                        if tb.sync_before == 0 || tb.sync_after == 0 {
+                            continue;
+                        }
+                        if pure_read(tb.access_before) && pure_read(tb.access_after) {
+                            continue;
+                        }
                     }
                     need_barrier = true;
                     all_buffers = false;

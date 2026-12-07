@@ -52,6 +52,8 @@ pub(crate) enum Call {
     #[allow(dead_code)]
     RtBuild = 21,
     WatchOp = 22,
+    TextureSizeAlign = 23,
+    PlacementHeap = 24,
 }
 
 /// Fast Unix-side SIGSEGV/SIGBUS + direct `mprotect` write-watch arguments (`watch_op`).
@@ -389,9 +391,42 @@ pub(crate) struct TextureArgs {
     pub(crate) samples: u64,
     pub(crate) usage: u64,
     pub(crate) storage: u64,
+    /// Optional `MTLHeapTypePlacement` handle (`0` uses the automatic heap pools).
+    pub(crate) heap: u64,
+    /// Byte offset inside `heap` when `heap != 0`.
+    pub(crate) heap_offset: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+}
+
+/// Queries `[device heapTextureSizeAndAlignWithDescriptor:]` for placement-heap packing.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TexSizeAlignArgs {
+    pub(crate) kind: u64,
+    pub(crate) format: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) depth: u64,
+    pub(crate) layers: u64,
+    pub(crate) levels: u64,
+    pub(crate) samples: u64,
+    pub(crate) usage: u64,
+    pub(crate) storage: u64,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) ok: u64,
+}
+
+/// Allocates a private `MTLHeapTypePlacement` heap for explicit-offset aliased targets.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PlacementHeapArgs {
+    pub(crate) size: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) allocated: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
