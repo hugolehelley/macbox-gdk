@@ -1751,22 +1751,44 @@ fn drain_deferred_ids() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapEvictPass {
+    Textures,
+    Spans,
+    TypedViews,
+}
+
+/// Staggers periodic eviction passes across a 30-frame cycle so they never
+/// stack on the same present frame. Under memory pressure, texture and span
+/// eviction accelerate to every 6 frames (still on disjoint phases) so heavy
+/// streaming cannot outrun reclamation.
+fn reap_maintenance_pass(frame: u64, pressure: bool) -> Option<ReapEvictPass> {
+    if frame == 0 {
+        return None;
+    }
+    let phase = frame % 30;
+    if phase == 0 || (pressure && phase.is_multiple_of(6)) {
+        Some(ReapEvictPass::Textures)
+    } else if phase == 10 || (pressure && phase % 6 == 4) {
+        Some(ReapEvictPass::Spans)
+    } else if phase == 20 {
+        Some(ReapEvictPass::TypedViews)
+    } else {
+        None
+    }
+}
+
 /// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     if frame > 0 {
-        // Stagger periodic eviction passes across the 30-frame cycle so they
-        // never stack on the same present frame (and never scan 30k+ textures
-        // on every single frame under memory pressure).
-        let phase = frame % 30;
         let pressure = super::texture::under_memory_pressure();
-        if phase == 0 || (pressure && phase == 15) {
-            super::texture::evict_unused(frame);
-        } else if phase == 10 || (pressure && phase == 25) {
-            evict_cold_spans(frame);
-        } else if phase == 20 {
-            crate::descriptor::metal::evict_unused_typed(frame);
+        match reap_maintenance_pass(frame, pressure) {
+            Some(ReapEvictPass::Textures) => super::texture::evict_unused(frame),
+            Some(ReapEvictPass::Spans) => evict_cold_spans(frame),
+            Some(ReapEvictPass::TypedViews) => crate::descriptor::metal::evict_unused_typed(frame),
+            None => {}
         }
         if frame.is_multiple_of(4) && has_buried_pins() {
             crate::list::metal::release_buried_segment_pins();
@@ -2467,6 +2489,36 @@ mod tests {
             (0x9_0000, 0x2_0000),
         ]);
         assert_eq!(out, vec![(0x1_0000, 0x4_0000), (0x8_0000, 0xb_0000)]);
+    }
+
+    #[test]
+    fn reap_maintenance_pass_staggers_and_accelerates_under_pressure() {
+        assert_eq!(reap_maintenance_pass(0, false), None);
+        assert_eq!(reap_maintenance_pass(0, true), None);
+
+        let mut normal_tex = 0;
+        let mut normal_span = 0;
+        let mut normal_typed = 0;
+        let mut press_tex = 0;
+        let mut press_span = 0;
+        let mut press_typed = 0;
+        for f in 1..=30 {
+            match reap_maintenance_pass(f, false) {
+                Some(ReapEvictPass::Textures) => normal_tex += 1,
+                Some(ReapEvictPass::Spans) => normal_span += 1,
+                Some(ReapEvictPass::TypedViews) => normal_typed += 1,
+                None => {}
+            }
+            match reap_maintenance_pass(f, true) {
+                Some(ReapEvictPass::Textures) => press_tex += 1,
+                Some(ReapEvictPass::Spans) => press_span += 1,
+                Some(ReapEvictPass::TypedViews) => press_typed += 1,
+                None => {}
+            }
+        }
+        assert_eq!((normal_tex, normal_span, normal_typed), (1, 1, 1));
+        assert_eq!((press_tex, press_span, press_typed), (5, 5, 1));
+        assert_eq!(reap_maintenance_pass(20, true), Some(ReapEvictPass::TypedViews));
     }
 
     #[test]

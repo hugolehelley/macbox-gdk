@@ -244,10 +244,36 @@ fn enqueue_pending_detach(iter: impl IntoIterator<Item = crate::watch::Tracked>)
     q.extend(iter);
 }
 
-fn drain_pending_detach(max: usize) -> Vec<crate::watch::Tracked> {
+fn detach_batch_limit(queued: usize, pressure: bool) -> usize {
+    if queued > 2048 {
+        256
+    } else if queued > 512 {
+        128
+    } else if pressure || queued > 128 {
+        64
+    } else {
+        32
+    }
+}
+
+fn drain_pending_detach(pressure: bool) -> Vec<crate::watch::Tracked> {
     let mut q = PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner());
-    let n = q.len().min(max);
+    let limit = detach_batch_limit(q.len(), pressure);
+    let n = q.len().min(limit);
     q.drain(..n).collect()
+}
+
+fn non_target_evict_budget(unused_b: u64, unused_high: u64, over_hard: bool, cand_count: usize) -> usize {
+    if !over_hard && unused_b <= unused_high {
+        return 256;
+    }
+    if unused_b > unused_high.saturating_mul(4) || cand_count > 8192 {
+        2048
+    } else if unused_b > unused_high.saturating_mul(2) || cand_count > 2048 {
+        1024
+    } else {
+        512
+    }
 }
 
 /// Cached total estimated bytes of non-target textures in `TEXTURES` (updated
@@ -409,10 +435,16 @@ pub(crate) fn evict_unused(frame: u64) {
     } else {
         180
     };
-    // Spread normal LRU trimming across calls so releasing hundreds of cold
-    // Metal textures never stalls a gameplay frame or holds guard locks long.
-    let max_evict = if over_hard { 128 } else { 256 };
+    // Pace normal LRU trimming, but scale up when unused textures accumulate
+    // under memory pressure so fast streaming cannot outrun eviction and push
+    // unified Metal residency into kernel paging stalls. Write-watch teardown
+    // is already deferred via `PENDING_DETACH`.
+    let max_evict = non_target_evict_budget(unused_b, unused_high, over_hard, cands.len());
     if !cands.is_empty() {
+        if cands.len() > max_evict {
+            cands.select_nth_unstable_by_key(max_evict, |&(lu, _, _, _)| lu);
+            cands.truncate(max_evict);
+        }
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
@@ -1217,8 +1249,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             enqueue_pending_detach(extracted);
         }
     }
-    const MAX_DETACH_PER_FRAME: usize = 32;
-    let trackers = drain_pending_detach(MAX_DETACH_PER_FRAME);
+    let trackers = drain_pending_detach(under_memory_pressure());
     if !trackers.is_empty() {
         if timed {
             UP_DETACH_N.fetch_add(trackers.len() as u64, Ordering::Relaxed);
@@ -2934,6 +2965,28 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_target_evict_budget_scales_with_pressure_and_backlog() {
+        let high = 512 << 20;
+        assert_eq!(non_target_evict_budget(256 << 20, high, false, 100), 256);
+        assert_eq!(non_target_evict_budget(256 << 20, high, true, 100), 512);
+        assert_eq!(non_target_evict_budget(high + 1, high, false, 100), 512);
+        assert_eq!(non_target_evict_budget(high * 2 + 1, high, true, 500), 1024);
+        assert_eq!(non_target_evict_budget(256 << 20, high, true, 3000), 1024);
+        assert_eq!(non_target_evict_budget(high * 4 + 1, high, true, 1000), 2048);
+        assert_eq!(non_target_evict_budget(256 << 20, high, true, 9000), 2048);
+    }
+
+    #[test]
+    fn detach_batch_limit_scales_when_queue_grows() {
+        assert_eq!(detach_batch_limit(0, false), 32);
+        assert_eq!(detach_batch_limit(128, false), 32);
+        assert_eq!(detach_batch_limit(128, true), 64);
+        assert_eq!(detach_batch_limit(129, false), 64);
+        assert_eq!(detach_batch_limit(513, false), 128);
+        assert_eq!(detach_batch_limit(2049, false), 256);
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
