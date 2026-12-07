@@ -6993,13 +6993,35 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     NSUInteger heap_bytes = is_rt ? rt_sz : tex_sz;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
-    // First-fit from oldest heap so long-lived textures pack into early heaps
-    // and newer heaps empty out cleanly after loading bursts.
+    // Fullest-heap-first (minimum remaining free bytes that still fits): packs
+    // live allocations into fewer heaps so sparse heaps empty completely and
+    // return wired memory to macOS instead of stranding holes.
+    id<MTLHeap> best = nil;
+    NSUInteger best_free = NSUIntegerMax;
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
+        NSUInteger alloc = h.allocatedSize;
+        NSUInteger used = h.usedSize;
+        if (used + sa.size > alloc) continue;
+        NSUInteger free_b = alloc - used;
+        if (best && free_b >= best_free) continue;
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
-            t = [h newTextureWithDescriptor:d];
-            if (t) break;
+            best = h;
+            best_free = free_b;
+            if (free_b == sa.size) break;
+        }
+    }
+    if (best) {
+        t = [best newTextureWithDescriptor:d];
+    }
+    if (!t) {
+        for (NSUInteger k = 0; k < count; k++) {
+            id<MTLHeap> h = pool[k];
+            if (h == best) continue;
+            if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                t = [h newTextureWithDescriptor:d];
+                if (t) break;
+            }
         }
     }
     if (!t) {
@@ -7213,14 +7235,41 @@ static NTSTATUS make_buffer(void *p)
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
+                // Fullest-heap-first so active physical-page sections pack into
+                // fewer heaps and idle heaps drain cleanly to usedSize == 0.
+                id<MTLHeap> best = nil;
+                NSUInteger best_free = NSUIntegerMax;
                 for (NSUInteger k = 0; k < count; k++) {
                     id<MTLHeap> h = buf_heaps[k];
+                    NSUInteger alloc = h.allocatedSize;
+                    NSUInteger used = h.usedSize;
+                    if (used + sa.size > alloc) continue;
+                    NSUInteger free_b = alloc - used;
+                    if (best && free_b >= best_free) continue;
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
-                        id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
-                        if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
-                            b = cand;
-                            pooled = 1;
-                            break;
+                        best = h;
+                        best_free = free_b;
+                        if (free_b == sa.size) break;
+                    }
+                }
+                if (best) {
+                    id<MTLBuffer> cand = [best newBufferWithLength:a->len options:opts];
+                    if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
+                        b = cand;
+                        pooled = 1;
+                    }
+                }
+                if (!b) {
+                    for (NSUInteger k = 0; k < count; k++) {
+                        id<MTLHeap> h = buf_heaps[k];
+                        if (h == best) continue;
+                        if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                            id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                            if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
+                                b = cand;
+                                pooled = 1;
+                                break;
+                            }
                         }
                     }
                 }
