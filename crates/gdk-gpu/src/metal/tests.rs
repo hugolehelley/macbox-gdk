@@ -219,6 +219,94 @@ fn archive_phase(phase: &str) {
     }
 }
 
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn depth_only_and_color_pipelines_archive_in_separate_shards() {
+    const NAME: &str = "depth_only_and_color_pipelines_archive_in_separate_shards";
+    const PHASE_VAR: &str = "MACBOX_TEST_DEPTH_ARCHIVE_PHASE";
+    if let Ok(phase) = std::env::var(PHASE_VAR) {
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let m = metal().expect("the child has the bridge");
+        let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+        let folder = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
+            .expect("the bridge made its cache folder");
+        let color_shard = folder.join("pipelines.metallib");
+        let depth_shard = folder.join("pipelines-rd-00.metallib");
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(false),
+        };
+        let first = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+        let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+        let build_both = || {
+            let mut color_t = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+            color_t.colors[0] = 70; // RGBA8_UNORM
+            color_t.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+            let p_color = m.render_pipeline(crate::metal::Program::Vertex(&first), Some(&pixel), &color_t, &[]).expect("color pipeline");
+            let depth_t = RenderTargets { samples: 1, topology: 3, depth: 252, ..Default::default() }; // DEPTH32_FLOAT, no color targets
+            let p_depth = m.render_pipeline(crate::metal::Program::Vertex(&first), Some(&pixel), &depth_t, &[]).expect("depth-only pipeline");
+            m.release(p_color.handle);
+            m.release(p_depth.handle);
+        };
+        let before = m.archive_stats(false);
+        assert_eq!(before.enabled, 1, "{before:?}");
+        match phase.as_str() {
+            "write" => {
+                assert_eq!(before.shards_loaded, 0, "{before:?}");
+                build_both();
+                let after = m.archive_stats(true);
+                assert!(after.shards_written >= 2, "expected separate color and depth shards: {after:?}");
+                assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+                assert!(std::fs::metadata(&color_shard).is_ok_and(|md| md.is_file() && md.len() > 0), "missing {color_shard:?}");
+                assert!(std::fs::metadata(&depth_shard).is_ok_and(|md| md.is_file() && md.len() > 0), "missing {depth_shard:?}");
+            }
+            "hit" => {
+                assert_eq!(before.shards_loaded, 2, "expected both color and depth shards loaded: {before:?}");
+                build_both();
+                let after = m.archive_stats(false);
+                assert!(after.hits >= before.hits + 2, "expected both pipelines to hit archive: {before:?} -> {after:?}");
+                assert_eq!(after.misses, before.misses, "unexpected archive miss: {before:?} -> {after:?}");
+            }
+            other => panic!("unknown phase {other}"),
+        }
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-depth-archive-test-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["write", "hit"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(PHASE_VAR, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
 #[cfg(macbox_dxc_metal)]
 #[repr(C)]
