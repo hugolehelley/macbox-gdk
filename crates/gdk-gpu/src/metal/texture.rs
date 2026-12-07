@@ -2330,7 +2330,9 @@ impl MetalTexture {
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
-        self.written.store(crate::frame::current(), Ordering::Relaxed);
+        let frame = crate::frame::current();
+        self.written.store(frame, Ordering::Relaxed);
+        self.touch(frame);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
     }
@@ -3060,6 +3062,35 @@ mod tests {
         remove_slot(&tex);
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(&e.tex, &tex));
         drop(tex.take_tracked());
+        drop(tex);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn gpu_wrote_refreshes_last_used() {
+        let name = "gpu_wrote_refreshes_last_used";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const R32_FLOAT: u32 = 41;
+        let res = crate::resource::test_texture(256, 256, R32_FLOAT, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.flags = RENDER_TARGET | UNORDERED;
+        // SAFETY: a fresh allocation of ours.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let tex = texture_of(mem as usize, &desc, 0).expect("Metal target texture");
+        assert!(tex.target);
+
+        tex.last_used.store(u64::MAX, Ordering::Relaxed);
+        tex.gpu_wrote();
+        let written = tex.written.load(Ordering::Relaxed);
+        assert_ne!(written, u64::MAX);
+        assert_eq!(tex.last_used.load(Ordering::Relaxed), written, "GPU writes must refresh last_used");
+
+        forget_at(mem as u64);
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
