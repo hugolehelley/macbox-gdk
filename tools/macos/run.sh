@@ -151,12 +151,6 @@ d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
-# Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
-# (shader translation, descriptor sync, streaming) do not retain gigabytes of
-# cold swapped-out Untagged segments over long sessions.
-d MIMALLOC_PURGE_DELAY 0
-d MIMALLOC_PURGE_DECOMMITS 1
-d MIMALLOC_ARENA_EAGER_COMMIT 0
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do

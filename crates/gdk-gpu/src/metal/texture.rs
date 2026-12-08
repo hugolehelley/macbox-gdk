@@ -307,12 +307,12 @@ pub(crate) fn evict_unused(frame: u64) {
         let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
         let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
         let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 1024 << 20 } else { 1280 << 20 });
+        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 640 << 20 } else { 1024 << 20 });
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
-        (uh, uh / 2, th, th.saturating_add(1 << 30), 1024 << 20)
+        (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
     let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, PLACED_TARGET_BYTES.load(Ordering::Relaxed));
@@ -344,22 +344,22 @@ pub(crate) fn evict_unused(frame: u64) {
             return;
         }
         let min_age: u64 = if pressure {
-            60
+            45
         } else if lb + ub > total_high {
             90
         } else {
             180
         };
         let min_gpu_written_age: u64 = if pressure { 300 } else { 600 };
-        let target_heavy = tb > target_high.saturating_add(512 << 20);
+        let target_heavy = tb > target_high.saturating_add(256 << 20);
         let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
-            240
+            90
         } else if pressure {
-            360
+            150
         } else {
-            600
+            480
         };
-        let overwrite_age: u64 = if target_heavy && pressure { 120 } else { 240 };
+        let overwrite_age: u64 = if target_heavy && pressure { 30 } else { 90 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
         for shard in &TEXTURES {
@@ -550,7 +550,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
                         let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= if pressure { 120 } else { 240 })
+                        t.target && (age >= if pressure { 30 } else { 90 })
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
