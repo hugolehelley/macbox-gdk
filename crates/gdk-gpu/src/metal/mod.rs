@@ -107,6 +107,7 @@ fn make() -> Result<Metal, String> {
         cache,
         name: [0; 64],
         err: [0; 128],
+        archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };

@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -209,7 +209,7 @@ static uint64_t ir_compat_flags(void);
 // `raw`: the cache folder the caller found in its environment (empty: none).
 static int is_transient_compiler_error(NSError *error);
 
-static void init_cache(const char *raw)
+static void init_cache(const char *raw, BOOL archive_write)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
@@ -235,7 +235,7 @@ static void init_cache(const char *raw)
         return;
     }
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
-    archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
+    if (archive_write) archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
     NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
         int last_existing = -1;
@@ -1135,7 +1135,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1182,7 +1182,7 @@ static NTSTATUS init(void *p)
                     if (residency_rt) [queue addResidencySet:residency_rt];
                 }
             }
-            init_cache(a->cache);
+            init_cache(a->cache, a->archive_write != 0);
             os_health_init();
             mfx_fg_init();
         }

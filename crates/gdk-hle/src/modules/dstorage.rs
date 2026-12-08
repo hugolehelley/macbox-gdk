@@ -1244,7 +1244,7 @@ struct Scratch {
 }
 
 /// Bytes the pool of [`Scratch`] buffers keeps between requests.
-const SCRATCH_KEPT: usize = 128 << 20;
+const SCRATCH_KEPT: usize = 32 << 20;
 
 static SCRATCH: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 

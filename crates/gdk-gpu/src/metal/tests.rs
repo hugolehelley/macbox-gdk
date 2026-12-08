@@ -148,16 +148,18 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
     let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
-    for dir in [&good, &blocked] {
+    let cold = format!(r"{root}\cold");
+    for dir in [&good, &blocked, &cold] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
+    for (phase, cache) in [("write", &good), ("read-only-hit", &good), ("read-only-miss", &cold), ("blocked", &blocked)] {
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
             .env("MACBOX_METAL_CACHE", cache)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", if phase.starts_with("read-only") { "0" } else { "1" })
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -188,7 +190,7 @@ fn archive_phase(phase: &str) {
         .expect("the bridge made its cache folder");
     let shard = folder.join("pipelines.metallib");
     let before = m.archive_stats(false);
-    assert_eq!(before.enabled, 1, "{before:?}");
+    assert_eq!(before.enabled, u64::from(!phase.starts_with("read-only")), "{before:?}");
     match phase {
         "write" => {
             assert_eq!(before.shards_loaded, 0, "{before:?}");
@@ -198,12 +200,20 @@ fn archive_phase(phase: &str) {
             assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
             assert!(std::fs::metadata(&shard).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {shard:?}");
         }
-        "hit" => {
+        "read-only-hit" => {
             assert_eq!(before.shards_loaded, 1, "{before:?}");
             draw();
-            let after = m.archive_stats(false);
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 0, "{after:?}");
             assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
             assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "read-only-miss" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            draw();
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 0, "{after:?}");
+            assert!(!shard.exists(), "unexpected shard at {shard:?}");
         }
         "blocked" => {
             // A folder where the shard goes: writing it fails at the rename.
