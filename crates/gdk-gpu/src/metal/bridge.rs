@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 27;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,24 @@ pub(crate) enum Call {
     #[allow(dead_code)]
     RtBuild = 21,
     WatchOp = 22,
+    TextureSizeAlign = 23,
+    PlacementHeap = 24,
+    ThreadQos = 25,
+}
+
+/// Request to set the calling Darwin thread's QoS class and optional Mach
+/// real-time time-constraint policy (`set_thread_qos`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadQosArgs {
+    pub(crate) qos_class: u64,
+    pub(crate) relative: u64,
+    pub(crate) rt_period_ns: u64,
+    pub(crate) rt_comp_ns: u64,
+    pub(crate) rt_constraint_ns: u64,
+    pub(crate) ok: u64,
+    pub(crate) qos_rc: u64,
+    pub(crate) rt_kr: u64,
 }
 
 /// Fast Unix-side SIGSEGV/SIGBUS + direct `mprotect` write-watch arguments (`watch_op`).
@@ -313,6 +331,7 @@ pub(crate) struct GraphicsArgs {
     pub(crate) stencil: u64,
     pub(crate) samples: u64,
     pub(crate) alpha_to_coverage: u64,
+    pub(crate) depth_bounds: u64,
     pub(crate) topology: u64,
     pub(crate) blend: [u64; 8],
     pub(crate) inputs: u64,
@@ -389,9 +408,42 @@ pub(crate) struct TextureArgs {
     pub(crate) samples: u64,
     pub(crate) usage: u64,
     pub(crate) storage: u64,
+    /// Optional `MTLHeapTypePlacement` handle (`0` uses the automatic heap pools).
+    pub(crate) heap: u64,
+    /// Byte offset inside `heap` when `heap != 0`.
+    pub(crate) heap_offset: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+}
+
+/// Queries `[device heapTextureSizeAndAlignWithDescriptor:]` for placement-heap packing.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TexSizeAlignArgs {
+    pub(crate) kind: u64,
+    pub(crate) format: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) depth: u64,
+    pub(crate) layers: u64,
+    pub(crate) levels: u64,
+    pub(crate) samples: u64,
+    pub(crate) usage: u64,
+    pub(crate) storage: u64,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) ok: u64,
+}
+
+/// Allocates a private `MTLHeapTypePlacement` heap for explicit-offset aliased targets.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PlacementHeapArgs {
+    pub(crate) size: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) allocated: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
@@ -467,9 +519,41 @@ type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
+#[derive(Clone, Copy)]
 pub(crate) struct Bridge {
     handle: u64,
     unix_call: UnixCall,
+}
+
+static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
+/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
+/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        relative: 0,
+        rt_period_ns: if realtime { 5_333_333 } else { 0 },
+        rt_comp_ns: if realtime { 4_800_000 } else { 0 },
+        rt_constraint_ns: if realtime { 5_200_000 } else { 0 },
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
@@ -516,7 +600,9 @@ impl Bridge {
                      macbox_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let _ = SHARED.set(bridge);
+            Ok(bridge)
         }
     }
 

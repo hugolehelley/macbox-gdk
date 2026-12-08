@@ -200,6 +200,11 @@ pub(crate) struct MetalPipeline {
     pub(crate) threads: [u64; 3],
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
+    /// True when this pipeline writes to the depth buffer (`DepthEnable && DepthWriteMask == ALL`).
+    pub(crate) depth_writes: bool,
+    /// True when this depth-only pipeline emulates D3D12 `DepthBoundsTestEnable`
+    /// via the bridge's built-in depth-bounds discard fragment shader.
+    pub(crate) depth_bounds: bool,
     pub(crate) raster: Raster,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
@@ -537,6 +542,8 @@ impl MetalPipeline {
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
+                    depth_writes: false,
+                    depth_bounds: false,
                     raster: Raster::default(),
                     layout,
                     stages,
@@ -582,10 +589,47 @@ impl MetalPipeline {
         } else {
             None
         };
-        let (targets, depth_args, depth_used, raster) = match graphics(g) {
+        let (mut targets, depth_args, depth_used, raster) = match graphics(g) {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        let depth_bounds_enabled = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("MACBOX_METAL_DEPTH_BOUNDS").ok().as_deref() != Some("0"))
+        };
+        let emulate_depth_bounds = g.depth_bounds
+            && depth_bounds_enabled
+            && stages.len() == 1
+            && targets.depth != 0
+            && targets.samples <= 1;
+        if emulate_depth_bounds {
+            targets.depth_bounds = true;
+        }
+        if g.depth_bounds {
+            static DB_PSOS: AtomicU64 = AtomicU64::new(0);
+            let n = DB_PSOS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 {
+                let ps_hash = stages.get(1).map(|(s, _)| s.hash.to_string()).unwrap_or_default();
+                tracing::info!(
+                    n,
+                    emulated = emulate_depth_bounds,
+                    stage = stages[0].0.stage,
+                    hash = %stages[0].0.hash,
+                    ps_hash,
+                    colors = ?targets.colors,
+                    depth_fmt = targets.depth,
+                    depth_cmp = depth_args.compare,
+                    depth_write = depth_args.write,
+                    stencil = depth_args.stencil,
+                    front = ?depth_args.front,
+                    back = ?depth_args.back,
+                    s_read = format_args!("{:#x}", depth_args.read_mask),
+                    s_write = format_args!("{:#x}", depth_args.write_mask),
+                    blend0 = format_args!("{:#x}", targets.blend[0]),
+                    "metal: graphics pipeline requests DepthBoundsTestEnable"
+                );
+            }
+        }
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -627,6 +671,8 @@ impl MetalPipeline {
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
+            depth_writes: depth_args.write != 0,
+            depth_bounds: emulate_depth_bounds,
             raster,
             layout,
             stages,

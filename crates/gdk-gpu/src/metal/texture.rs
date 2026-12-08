@@ -145,6 +145,8 @@ pub(crate) struct MetalTexture {
     /// Set once removed from `TEXTURES` (evicted, forgotten, or replaced by a
     /// remade texture) so cached descriptor entries never hand out stale handles.
     evicted: AtomicBool,
+    /// Shared `MTLHeapTypePlacement` backing this target when packed in an alias pool.
+    placement_heap: Option<Arc<super::poolheap::PlacementHeap>>,
 }
 
 #[derive(Default)]
@@ -313,13 +315,15 @@ pub(crate) fn evict_unused(frame: u64) {
         (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
     let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
-        let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
+        let (mut lb, mut ub, mut tb) = (0u64, 0u64, PLACED_TARGET_BYTES.load(Ordering::Relaxed));
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for t in m.values() {
                 if t.target {
-                    tb += t.est_bytes;
+                    if t.placement_heap.is_none() {
+                        tb += t.est_bytes;
+                    }
                     continue;
                 }
                 if t.pinned() {
@@ -367,7 +371,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 let lu = t.last_used.load(Ordering::Relaxed);
                 let ls = t.live_slots.load(Ordering::Acquire);
                 if t.target {
-                    if want_target {
+                    if want_target && t.placement_heap.is_none() {
                         target_all.push((lu, k, t.memory, t.est_bytes, ls));
                     }
                 } else if !t.pinned() && want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
@@ -1485,11 +1489,17 @@ fn max_tex_dim() -> u64 {
     })
 }
 
-fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
-    let cap = max_tex_dim();
+fn cap_mip_with_limit(cap: u64, width: u64, height: u64, mips: u32, format: u64) -> u32 {
     // Leave low-mip UI / loading-screen art (mips <= 4) crisp while capping
-    // full mipmapped streamed world textures.
-    if cap == 0 || !compressed || mips <= 4 {
+    // full mipmapped streamed world textures. Under a >= 256 px cap, also keep
+    // <= 512x512 UI/HUD/icon atlases (low-mip chains or full-RGBA BC2/BC3/BC7)
+    // at mip 0 while still capping full-mip world material maps (BC1 diffuse,
+    // BC4 masks, BC5 normals, BC6H HDR) and >= 1024 px textures so wired texture
+    // memory stays comfortably below 24 GiB host pressure thresholds.
+    if cap == 0 || !format::compressed(format) || mips <= 4 {
+        return 0;
+    }
+    if cap >= 256 && width <= 512 && height <= 512 && (mips <= 6 || format::ui_compressed(format)) {
         return 0;
     }
     let mut mip = 0u32;
@@ -1503,11 +1513,15 @@ fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32
     mip
 }
 
+fn cap_mip_for_dims(width: u64, height: u64, mips: u32, format: u64) -> u32 {
+    cap_mip_with_limit(max_tex_dim(), width, height, mips, format)
+}
+
 fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     if t.base_mip == 0 {
         return false;
     }
-    let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, format::compressed(t.format));
+    let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, t.format);
     if req_min_mip < t.srv_base_mip && req_min_mip.max(cap_mip) < t.base_mip {
         return true;
     }
@@ -1614,6 +1628,84 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+/// Bytes currently wired in shared `MTLHeapTypePlacement` alias-pool heaps.
+static PLACED_TARGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn add_target_bytes(bytes: u64) {
+    PLACED_TARGET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn sub_target_bytes(bytes: u64) {
+    PLACED_TARGET_BYTES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(bytes)))
+        .ok();
+}
+
+/// Whether a private target resource is safe to pack into an aliased
+/// `MTLHeapTypePlacement` heap on Apple Silicon: single-sample, non-depth/stencil,
+/// and `shader_writable` so `MTLTextureUsageShaderWrite` forces uncompressed
+/// tile layout with no hidden lossless RT / Hi-Z / MSAA compression metadata
+/// that Metal cannot discard on alias handoff.
+pub(crate) fn alias_pool_eligible(desc: &ResourceDesc) -> bool {
+    let raw_format = pixel(desc);
+    if raw_format == mtl::INVALID {
+        return false;
+    }
+    let samples = desc.sample_count.max(1);
+    if samples != 1 || desc.flags & DEPTH_FLAG != 0 {
+        return false;
+    }
+    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
+    if !target {
+        return false;
+    }
+    let format = if raw_format == mtl::RGB9E5_FLOAT { mtl::R32_UINT } else { raw_format };
+    !format::has_depth(format) && !format::has_stencil(format) && format::shader_writable(format)
+}
+
+/// Computes the exact Metal `TextureArgs` for an alias-pool-eligible private
+/// color/UAV target (`base_mip = 0`, `more = 0`, with `MTLTextureUsageShaderWrite`
+/// forced on so Apple Silicon never enables lossless compression metadata on
+/// aliased placement-heap textures).
+pub(crate) fn target_texture_args(desc: &ResourceDesc) -> Option<TextureArgs> {
+    if !alias_pool_eligible(desc) {
+        return None;
+    }
+    let raw_format = pixel(desc);
+    let format = if raw_format == mtl::RGB9E5_FLOAT { mtl::R32_UINT } else { raw_format };
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    let kind = match desc.dimension {
+        TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_1D => kind::TWO,
+        TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_2D => kind::TWO,
+        TEXTURE_3D => kind::THREE,
+        _ => return None,
+    };
+    let usage = usage_for(desc) | 2;
+    let mips = crate::resource::mip_count(desc);
+    let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
+    Some(TextureArgs {
+        kind,
+        format,
+        width: desc.width.max(1),
+        height: u64::from(desc.height.max(1)),
+        depth: u64::from(depth),
+        layers: u64::from(layers),
+        levels: u64::from(mips.max(1)),
+        samples: 1,
+        usage,
+        storage: 2,
+        ..Default::default()
+    })
+}
+
+#[inline]
+fn rt_compress_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_RT_COMPRESS").ok().as_deref() == Some("1"))
+}
+
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
 /// render target for render targets and depth, shader write for unordered
 /// access.
@@ -1662,10 +1754,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     // With `MACBOX_METAL_RT_COMPRESS=1`, omit speculative ShaderWrite on pure
     // render targets (keeping it for UNORDERED and RGB9E5) so Apple7-9 GPUs
     // retain lossless TBDR render-target compression.
-    let rt_compress = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("MACBOX_METAL_RT_COMPRESS").ok().as_deref() == Some("1"))
-    };
+    let rt_compress = rt_compress_on();
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
         && ((!rt_compress && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
@@ -1693,7 +1782,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     {
         let wrapped_first = first_wrapped_mip(memory, &spans, slices, mips);
         let srv_clamped = min_mip.min(mips.saturating_sub(1));
-        let cap_mip = cap_mip_for_dims(desc.width, u64::from(desc.height.max(1)), mips, format::compressed(format));
+        let cap_mip = cap_mip_for_dims(desc.width, u64::from(desc.height.max(1)), mips, format);
         (wrapped_first.max(srv_clamped).max(cap_mip).min(mips.saturating_sub(1)), srv_clamped)
     } else {
         (0, 0)
@@ -1719,7 +1808,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     let alloc_width = (desc.width >> base_mip).max(1);
     let alloc_height = (u64::from(desc.height.max(1)) >> base_mip).max(1);
     let alloc_levels = u64::from(mips.saturating_sub(base_mip).max(1));
-    let made = m.texture(TextureArgs {
+    let tex_args = TextureArgs {
         kind,
         format,
         width: alloc_width,
@@ -1732,7 +1821,31 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
         ..Default::default()
-    })?;
+    };
+    let mut placement_heap = None;
+    let made = if target && base_mip == 0 && alias_pool_eligible(desc) {
+        // Force `MTLTextureUsageShaderWrite` on placement-heap aliased textures
+        // so Apple Silicon never enables hidden lossless RT compression metadata
+        // that cannot be discarded on alias handoff; standalone fallbacks keep
+        // the original `tex_args` (`MACBOX_METAL_RT_COMPRESS` preserved).
+        let mut alias_args = tex_args;
+        alias_args.usage |= 2;
+        if let Some((ph, offset)) = super::poolheap::place(memory, &alias_args) {
+            alias_args.heap = ph.handle();
+            alias_args.heap_offset = offset;
+            if let Some(placed) = m.texture(alias_args) {
+                usage = alias_args.usage;
+                placement_heap = Some(ph);
+                placed
+            } else {
+                m.texture(tex_args)?
+            }
+        } else {
+            m.texture(tex_args)?
+        }
+    } else {
+        m.texture(tex_args)?
+    };
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -1771,6 +1884,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
+        placement_heap,
     })
 }
 
@@ -2297,6 +2411,7 @@ impl MetalTexture {
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),
+                        placement_heap: None,
                     }));
                 }
                 if reused < planes.len() {
@@ -2416,7 +2531,9 @@ impl MetalTexture {
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
-        self.written.store(crate::frame::current(), Ordering::Relaxed);
+        let frame = crate::frame::current();
+        self.written.store(frame, Ordering::Relaxed);
+        self.touch(frame);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
     }
@@ -3184,5 +3301,57 @@ mod tests {
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn gpu_wrote_refreshes_last_used() {
+        let name = "gpu_wrote_refreshes_last_used";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const R32_FLOAT: u32 = 41;
+        let res = crate::resource::test_texture(256, 256, R32_FLOAT, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.flags = RENDER_TARGET | UNORDERED;
+        // SAFETY: a fresh allocation of ours.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let tex = texture_of(mem as usize, &desc, 0).expect("Metal target texture");
+        assert!(tex.target);
+
+        tex.last_used.store(u64::MAX, Ordering::Relaxed);
+        tex.gpu_wrote();
+        let written = tex.written.load(Ordering::Relaxed);
+        assert_ne!(written, u64::MAX);
+        assert_eq!(tex.last_used.load(Ordering::Relaxed), written, "GPU writes must refresh last_used");
+
+        forget_at(mem as u64);
+        drop(tex);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn cap_mip_preserves_small_ui_textures_while_capping_large_world_textures() {
+        use format::mtl;
+        // Under a 256px cap, <= 512x512 BC7/BC3/BC2 UI atlases and low-mip
+        // textures remain at mip 0, while full-mip 512x512 BC1/BC4/BC5/BC6H
+        // world material maps and all >= 1024px textures cap down to 256px.
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC7_RGBA_UNORM), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 256, 10, mtl::BC3_RGBA_SRGB), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 6, mtl::BC1_RGBA), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC5_RG_UNORM), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC4_R_UNORM), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC1_RGBA), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC6H_RGB_UFLOAT), 1);
+        assert_eq!(cap_mip_with_limit(256, 1024, 1024, 11, mtl::BC7_RGBA_UNORM), 2);
+        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, mtl::BC7_RGBA_UNORM), 3);
+        assert_eq!(cap_mip_with_limit(256, 4096, 2048, 13, mtl::BC1_RGBA), 4);
+        // Low-RAM 128px cap still caps 512x512 textures to 128x128.
+        assert_eq!(cap_mip_with_limit(128, 512, 512, 10, mtl::BC7_RGBA_UNORM), 2);
+        // Low-mip UI art and uncompressed textures stay uncapped.
+        assert_eq!(cap_mip_with_limit(128, 1024, 1024, 4, mtl::BC7_RGBA_UNORM), 0);
+        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, mtl::RGBA8_UNORM), 0);
     }
 }

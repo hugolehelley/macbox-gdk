@@ -216,6 +216,18 @@ pub(crate) fn compressed(f: u64) -> bool {
     (130..=153).contains(&f)
 }
 
+/// Whether a block-compressed Metal format carries full RGB+alpha (BC2/BC3/BC7),
+/// typically used for UI, HUD, and small screen/icon atlases rather than opaque
+/// world diffuse (BC1), single/dual-channel masks & normals (BC4/BC5), or HDR
+/// environment maps (BC6H).
+pub(crate) fn ui_compressed(f: u64) -> bool {
+    use mtl::*;
+    matches!(
+        f,
+        BC2_RGBA | BC2_RGBA_SRGB | BC3_RGBA | BC3_RGBA_SRGB | BC7_RGBA_UNORM | BC7_RGBA_UNORM_SRGB
+    )
+}
+
 /// A compressed format with its sRGB twin folded in: the class of formats
 /// Metal makes views between (`f` itself for others).
 pub(crate) fn view_class(f: u64) -> u64 {

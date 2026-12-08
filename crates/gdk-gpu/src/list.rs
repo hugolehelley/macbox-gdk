@@ -1711,17 +1711,24 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
     }
     if mask != u64::MAX {
         crate::sync_census::note(crate::sync_census::Site::SampleMask, mask as u32, (mask >> 32) as u32, 0, 0);
+        #[cfg(windows)]
+        if crate::metal::on() {
+            static SEEN_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 16 && !seen.contains(&mask) {
+                seen.push(mask);
+                tracing::info!(
+                    mask = format_args!("{mask:#018x}"),
+                    frame = crate::frame::current(),
+                    distinct = seen.len(),
+                    "metal: OMSetSampleMaskX non-trivial quad mask (not emulated on Metal)"
+                );
+            }
+        }
     }
 }
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-    #[cfg(windows)]
-    if crate::metal::on() {
-        static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-            tracing::info!(min, max, "metal: OMSetDepthBounds called (not emulated on Metal)");
-        }
-    }
     #[cfg(windows)]
     with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     #[cfg(not(windows))]

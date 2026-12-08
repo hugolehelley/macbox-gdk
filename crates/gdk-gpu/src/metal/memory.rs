@@ -627,6 +627,11 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 ///    for at least 4 frames (owned) or 30 frames (virtual).
 /// 2. Cold owned spans unused for at least `min_age` frames when total
 ///    remaining owned spans exceed `owned_bytes_limit` or `owned_count_limit`.
+///
+/// `is_pinned` names spans a live descriptor still uses. They are never
+/// picked, so they cannot spend `max_evict` on calls that cannot evict them.
+/// They still count as live owned bytes and entries, and enclosing pinned
+/// spans still subsume unpinned inner spans.
 fn select_evictable_spans(
     entries: &[(usize, usize, bool, u64)],
     frame: u64,
@@ -634,6 +639,7 @@ fn select_evictable_spans(
     owned_bytes_limit: u64,
     owned_count_limit: usize,
     max_evict: usize,
+    is_pinned: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, usize)> {
     if entries.is_empty() || max_evict == 0 {
         return Vec::new();
@@ -647,12 +653,11 @@ fn select_evictable_spans(
     for &(s, l, owned, last_used) in &sorted {
         let end = s.saturating_add(l);
         let age = frame.saturating_sub(last_used);
-        if end <= max_end && age >= if owned { 4 } else { 30 } {
-            if out.len() < max_evict {
-                out.push((s, l));
-                continue;
-            }
-        } else if end > max_end {
+        if end <= max_end && age >= if owned { 4 } else { 30 } && out.len() < max_evict && !is_pinned(s, l) {
+            out.push((s, l));
+            continue;
+        }
+        if end > max_end {
             max_end = end;
         }
         if owned {
@@ -667,7 +672,7 @@ fn select_evictable_spans(
             if out.len() >= max_evict || (owned_bytes <= owned_bytes_limit && rem_count <= owned_count_limit) {
                 break;
             }
-            if frame.saturating_sub(lu) >= min_age {
+            if frame.saturating_sub(lu) >= min_age && !is_pinned(s, l) {
                 out.push((s, l));
                 owned_bytes = owned_bytes.saturating_sub(l as u64);
                 rem_count -= 1;
@@ -679,9 +684,10 @@ fn select_evictable_spans(
 
 /// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
-/// without ever invalidating active descriptor slots. Filters out
-/// descriptor-heap-pinned spans before applying `MAX_EVICT` so long-lived
-/// `spans_buf` cannot head-of-line block eviction of cold `spans_root`.
+/// without ever invalidating active descriptor slots. Skips descriptor-pinned
+/// spans inside `select_evictable_spans` so long-lived `spans_buf` cannot burn
+/// `MAX_EVICT`, while preserving pinned enclosing spans for subsumption and
+/// byte-limit accounting.
 fn evict_cold_spans(frame: u64) {
     const OWNED_BYTES_LIMIT: u64 = 16 << 20;
     const OWNED_COUNT_LIMIT: usize = 24;
@@ -701,27 +707,34 @@ fn evict_cold_spans(frame: u64) {
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed), w.wrap_id))
             .collect()
     };
-    let mut unpinned: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
+    let mut snap: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
+    let mut pinned: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut unpinned_owned = 0usize;
     for (s, l, owned, lu, wid) in raw_snap {
-        if !crate::descriptor::metal::has_live_uses(wid) {
-            unpinned.push((s, l, owned, lu));
+        let is_pin = crate::descriptor::metal::has_live_uses(wid);
+        if is_pin {
+            pinned.insert((s, l));
+        } else if owned {
+            unpinned_owned += 1;
         }
+        snap.push((s, l, owned, lu));
     }
-    let owned_cnt = unpinned.iter().filter(|x| x.2).count();
-    let min_age = if low_mem || pressure {
-        15
-    } else if owned_cnt > 128 {
+    let min_age = if low_mem {
         30
-    } else {
+    } else if pressure || unpinned_owned > 128 {
         60
+    } else {
+        90
     };
+    let mut is_pinned = |s: usize, l: usize| pinned.contains(&(s, l));
     let candidates = select_evictable_spans(
-        &unpinned,
+        &snap,
         frame,
         min_age,
         OWNED_BYTES_LIMIT,
         OWNED_COUNT_LIMIT,
         MAX_EVICT,
+        &mut is_pinned,
     );
     if candidates.is_empty() {
         return;
@@ -1751,18 +1764,23 @@ fn drain_deferred_ids() {
     }
 }
 
+const REAP_TEXTURES: u8 = 1 << 0;
+const REAP_SPANS: u8 = 1 << 1;
+const REAP_TYPED: u8 = 1 << 2;
+const REAP_BURIED_PINS: u8 = 1 << 3;
+
 /// Background maintenance worker (`macbox metal reap`) that runs periodic
 /// texture/span/typed-view eviction off `macbox metal submit` so GPU command
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
 struct ReapRequest {
     frame: u64,
-    need_bg: bool,
+    pending_bg: u8,
     presents: Vec<(u64, u64)>,
 }
 
 static REAP_WORKER_STATE: Mutex<ReapRequest> = Mutex::new(ReapRequest {
     frame: 0,
-    need_bg: false,
+    pending_bg: 0,
     presents: Vec::new(),
 });
 static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -1772,13 +1790,13 @@ fn start_reap_worker() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
             loop {
-                let (frame, need_bg, pending_presents) = {
+                let (frame, pending_bg, pending_presents) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if g.need_bg || !g.presents.is_empty() {
+                        if g.pending_bg != 0 || !g.presents.is_empty() {
                             let f = g.frame;
-                            let bg = g.need_bg;
-                            g.need_bg = false;
+                            let bg = g.pending_bg;
+                            g.pending_bg = 0;
                             let p = std::mem::take(&mut g.presents);
                             break (f, bg, p);
                         }
@@ -1845,21 +1863,19 @@ fn start_reap_worker() {
                         }
                     }
                 }
-                if !need_bg || frame == 0 {
+                if pending_bg == 0 || frame == 0 {
                     continue;
                 }
-                let phase = frame % 30;
-                let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && phase == 15) {
+                if pending_bg & REAP_TEXTURES != 0 {
                     super::texture::evict_unused(frame);
                 }
-                if phase == 10 || (pressure && phase == 25) {
+                if pending_bg & REAP_SPANS != 0 {
                     evict_cold_spans(frame);
                 }
-                if phase == 20 {
+                if pending_bg & REAP_TYPED != 0 {
                     crate::descriptor::metal::evict_unused_typed(frame);
                 }
-                if frame.is_multiple_of(4) && has_buried_pins() {
+                if pending_bg & REAP_BURIED_PINS != 0 && has_buried_pins() {
                     crate::list::metal::release_buried_segment_pins();
                 }
             }
@@ -1875,21 +1891,28 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         return;
     }
     start_reap_worker();
-    let need_bg = if frame > 0 {
+    let mut bg = 0u8;
+    if frame > 0 {
         let phase = frame % 30;
-        phase == 0
-            || phase == 10
-            || phase == 20
-            || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
-    } else {
-        false
-    };
+        let pressure = super::texture::under_memory_pressure();
+        if phase == 0 || (pressure && phase == 15) {
+            bg |= REAP_TEXTURES;
+        }
+        if phase == 10 || (pressure && phase == 25) {
+            bg |= REAP_SPANS;
+        }
+        if phase == 20 {
+            bg |= REAP_TYPED;
+        }
+        if frame.is_multiple_of(4) && has_buried_pins() {
+            bg |= REAP_BURIED_PINS;
+        }
+    }
     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if frame > g.frame {
         g.frame = frame;
     }
-    g.need_bg |= need_bg;
+    g.pending_bg |= bg;
     g.presents.push((frame, last_serial));
     REAP_WORKER_CV.notify_one();
 }
@@ -2550,8 +2573,23 @@ mod tests {
             (0x20_0000, 0x2000, true, 15),
             (0x30_0000, 0x2000, true, 195), // fresh (< min_age 180) -> keep
         ];
-        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
+        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64, &mut |_, _| false);
         assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
+    }
+
+    #[test]
+    fn select_evictable_spans_pinned_spans_do_not_use_the_eviction_quota() {
+        // Enclosing fresh owned span, so the 300 spans below are subsumed by it.
+        let mut entries = vec![(0x1000, 0x100_0000, true, 199)];
+        // 300 old subsumed owned spans, all named by a live descriptor.
+        let pinned_range = 0x1100..=0x1000 + 300 * 0x100;
+        for i in 1..=300 {
+            entries.push((0x1000 + i * 0x100, 0x100, true, 10));
+        }
+        // One old cold standalone owned span, not pinned.
+        entries.push((0x1000_0000, 0x2000, true, 10));
+        let picked = select_evictable_spans(&entries, 200, 180, 0x1000, 1, 64, &mut |s, _| pinned_range.contains(&s));
+        assert_eq!(picked, vec![(0x1000_0000, 0x2000)]);
     }
 
     #[test]

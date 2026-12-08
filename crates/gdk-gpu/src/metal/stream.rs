@@ -73,6 +73,12 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// Bind emulated depth-bounds `[min, max]` (float bits) and the active depth
+    /// snapshot texture to fragment slot 0 for a depth-only `DepthBoundsTestEnable` pass.
+    DepthBounds = 32,
+    /// Blit-copy `(tex, level, slice)` into a private snapshot texture for
+    /// emulated `DepthBoundsTestEnable` fragment reads (must run outside a pass).
+    DepthBoundsSnap = 33,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -505,6 +511,7 @@ impl Stream {
         mv_scale: [f32; 2],
         pre_exposure: f32,
         sharpness: f32,
+        camera: [f32; 4],
         flags: u64,
     ) {
         let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
@@ -525,7 +532,8 @@ impl Stream {
                 pack_f32(mv_scale[0], mv_scale[1]),
                 pack_f32(pre_exposure, sharpness),
                 flags,
-                0,
+                pack_f32(camera[0], camera[1]),
+                pack_f32(camera[2], camera[3]),
             ],
         );
     }
@@ -678,6 +686,18 @@ impl Stream {
 
     pub(crate) fn stencil_ref(&mut self, front: u32, back: u32) {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
+    }
+
+    /// Snapshots depth attachment `(texture, level, slice)` into a bridge-owned
+    /// private texture before a render pass using emulated `DepthBoundsTestEnable`.
+    pub(crate) fn depth_bounds_snap(&mut self, texture: Handle, level: u32, slice: u32) {
+        self.push(Kind::DepthBoundsSnap, &[texture, u64::from(level) | (u64::from(slice) << 16)]);
+    }
+
+    /// Sets emulated depth-bounds `[min, max]` and binds the depth snapshot
+    /// texture for the current render pass's depth-only bounds-tested draws.
+    pub(crate) fn depth_bounds(&mut self, min: f32, max: f32) {
+        self.push(Kind::DepthBounds, &[u64::from(min.to_bits()), u64::from(max.to_bits())]);
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).

@@ -345,6 +345,7 @@ pub(crate) struct Recording {
     topology: u32,
     blend: [f32; 4],
     stencil: u32,
+    depth_bounds: [f32; 2],
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -369,6 +370,13 @@ pub(crate) struct Recording {
     pass_sc_dirty: bool,
     pass_blend_dirty: bool,
     pass_sref_dirty: bool,
+    /// Depth-bounds `[min, max]` float bits currently bound to fragment slot 0
+    /// in the open pass (cleared when a normal pixel stage overwrites slot 0).
+    pass_db_bound: Option<(u32, u32)>,
+    /// Last `(depth_tex_handle, level, slice)` snapshotted for depth-bounds testing
+    /// in the current segment, and whether depth was modified since that snapshot.
+    depth_snap_key: Option<(Handle, u32, u32)>,
+    depth_snap_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
     /// True when a barrier that may synchronize indirect argument buffers
@@ -773,6 +781,8 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 fn new_recording() -> Recording {
     Recording {
         blend: [1.0; 4],
+        depth_bounds: [0.0, 1.0],
+        depth_snap_dirty: true,
         caches: Some(RecordingCaches::new()),
         wave_plan: wave_plan_enabled(),
         ..Default::default()
@@ -908,6 +918,7 @@ impl Recording {
         self.pass_sc_dirty = true;
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
+        self.pass_db_bound = None;
         self.pass_vb_valid = 0;
         self.pass_saw_ind_barrier = false;
     }
@@ -1499,6 +1510,8 @@ impl Recording {
         self.discarded.clear();
         self.end_pass();
         self.flush_compute_wave();
+        self.depth_snap_key = None;
+        self.depth_snap_dirty = true;
         if !self.texback_targets.is_empty() {
             for target in self.texback_targets.drain(..) {
                 if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
@@ -1554,6 +1567,9 @@ impl Recording {
                 }
                 if writes {
                     u.last = Some(side);
+                    if side == DEPTH {
+                        self.depth_snap_dirty = true;
+                    }
                 }
                 copy
             }
@@ -2209,6 +2225,24 @@ impl Recording {
             return None;
         }
         self.apply_pending_twin_uses();
+        if p.depth_bounds && (self.depth_bounds[0] > 0.0 || self.depth_bounds[1] < 1.0) {
+            if let Some(drec) = self.depth
+                && let Some((a, t, _, _, _)) = attachment(&drec, true)
+            {
+                let snap_key = (t.handle, u32::from(a.level), u32::from(a.slice));
+                if self.depth_snap_dirty || self.depth_snap_key != Some(snap_key) {
+                    self.flush_clears_for(drec.resource);
+                    self.end_pass();
+                    self.flush_compute_wave();
+                    self.fresh(&t);
+                    self.use_depth_twin(&t, crate::metal::texture::DEPTH, false);
+                    self.current.stream.depth_bounds_snap(t.handle, u32::from(a.level), u32::from(a.slice));
+                    self.current.keep.push(t);
+                    self.depth_snap_key = Some(snap_key);
+                    self.depth_snap_dirty = false;
+                }
+            }
+        }
         if !self.pass() {
             self.stage_args = stages;
             return None;
@@ -2290,6 +2324,33 @@ impl Recording {
         if self.pass_sref_dirty {
             s.stencil_ref(self.stencil, self.stencil);
             self.pass_sref_dirty = false;
+        }
+        if p.depth_bounds {
+            let db_key = (self.depth_bounds[0].to_bits(), self.depth_bounds[1].to_bits());
+            if self.pass_db_bound != Some(db_key) {
+                s.depth_bounds(self.depth_bounds[0], self.depth_bounds[1]);
+                self.pass_db_bound = Some(db_key);
+            }
+            if self.depth_bounds[0] > 0.0 || self.depth_bounds[1] < 1.0 {
+                static DB_DRAWS: AtomicU64 = AtomicU64::new(0);
+                let n = DB_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 16 {
+                    tracing::info!(
+                        n,
+                        frame = crate::frame::current(),
+                        min = self.depth_bounds[0],
+                        max = self.depth_bounds[1],
+                        stencil_ref = format_args!("{:#x}", self.stencil),
+                        depth_writes = p.depth_writes,
+                        "metal: emulated depth-bounds draw"
+                    );
+                }
+            }
+        } else if p.stages.iter().any(|&(_, v)| v == Visibility::Pixel) {
+            self.pass_db_bound = None;
+        }
+        if p.depth_writes {
+            self.depth_snap_dirty = true;
         }
         // An input layout's slots: the title's buffers in title memory; a
         // slot left unbound reads zeros, as on D3D12. Skip re-emitting when
@@ -2499,6 +2560,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             arg_buf,
             stage_args,
             blend: [1.0; 4],
+            depth_bounds: [0.0, 1.0],
+            depth_snap_dirty: true,
             wave_plan: wave_plan_enabled(),
             ..Default::default()
         };
@@ -2561,6 +2624,27 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
     with_state(this, |r| {
         r.stencil = reference;
         r.pass_sref_dirty = true;
+    });
+}
+
+extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    if min > 0.0 || max < 1.0 {
+        static SEEN_RANGES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (min.to_bits() >> 16, max.to_bits() >> 16);
+        if seen.len() < 32 && !seen.contains(&key) {
+            seen.push(key);
+            tracing::info!(
+                min,
+                max,
+                frame = crate::frame::current(),
+                distinct = seen.len(),
+                "metal: OMSetDepthBounds non-trivial range"
+            );
+        }
+    }
+    with_state(this, |r| {
+        r.depth_bounds = [min, max];
     });
 }
 
@@ -2884,6 +2968,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             mv_scale = ?desc.mv_scale,
             pre_exposure = desc.pre_exposure,
             sharpness = desc.sharpness,
+            near_plane = desc.near_plane,
+            far_plane = desc.far_plane,
+            fov_deg = desc.fov_deg,
+            delta_time = desc.delta_time,
             flags = format_args!("{:#x}", desc.flags),
             "MetalFX upscaling first dispatch"
         );
@@ -2920,6 +3008,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.mv_scale,
             desc.pre_exposure,
             desc.sharpness,
+            [desc.near_plane, desc.far_plane, desc.fov_deg, desc.delta_time],
             desc.flags,
         );
         r.current.stream.barrier();
@@ -3309,9 +3398,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
+    // D3D12_BARRIER_SYNC_ALL_SHADING (0x1000) covers vertex, pixel, and compute stages.
     const SYNC_COMPUTE: u32 =
-        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
+        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
+    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x1000 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
     let mut need_barrier = false;
@@ -3355,14 +3445,26 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             }
             TEXTURE_GROUP => {
+                const LAYOUT_UNDEFINED: u32 = 0xffff_ffff;
+                const BARRIER_FLAG_DISCARD: u32 = 1;
                 // SAFETY: `g.count` 64-byte `D3D12_TEXTURE_BARRIER` entries.
                 let tbs = unsafe { std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize) };
                 for tb in tbs {
-                    if tb.sync_before == 0 || tb.sync_after == 0 {
-                        continue;
-                    }
-                    if pure_read(tb.access_before) && pure_read(tb.access_after) {
-                        continue;
+                    let alias_handoff = crate::metal::poolheap::enabled()
+                        && (tb.layout_before == LAYOUT_UNDEFINED
+                            || tb.layout_after == LAYOUT_UNDEFINED
+                            || tb.flags & BARRIER_FLAG_DISCARD != 0);
+                    if alias_handoff {
+                        global_barrier = true;
+                        needs_compute_barrier = true;
+                        needs_render_barrier = true;
+                    } else {
+                        if tb.sync_before == 0 || tb.sync_after == 0 {
+                            continue;
+                        }
+                        if pure_read(tb.access_before) && pure_read(tb.access_after) {
+                            continue;
+                        }
                     }
                     need_barrier = true;
                     all_buffers = false;
@@ -3705,6 +3807,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             }
             if r.open_pass_uses_handle(t.handle) {
                 r.end_pass();
+            }
+            if flags & 1 != 0 {
+                r.depth_snap_dirty = true;
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
             // Merge with an existing pending clear on the exact same DSV subresource
@@ -4788,7 +4893,7 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
 
 /// The Metal method table: [`super::list_table`]'s, with these in their slots.
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
-    const METHODS: [(usize, *const ()); 44] = [
+    const METHODS: [(usize, *const ()); 45] = [
         (9, close as *const ()),
         (10, reset as *const ()),
         (12, draw as *const ()),
@@ -4828,6 +4933,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (54, clear_unordered_float as *const ()),
         (59, execute_indirect as *const ()),
         (60, copy_memory as *const ()),
+        (68, depth_bounds as *const ()),
         (69, write32 as *const ()),
         (70, write64 as *const ()),
         (71, wait32 as *const ()),
