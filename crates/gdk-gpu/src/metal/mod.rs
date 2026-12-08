@@ -7,7 +7,7 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
-mod bridge;
+pub(crate) mod bridge;
 pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod memory;
