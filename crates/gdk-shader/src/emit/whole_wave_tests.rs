@@ -450,6 +450,41 @@ fn paired_waves_translates_multi_wave64_without_halves_local() {
     assert!(!shader_100.dxil.is_empty());
 }
 
+/// When `MACBOX_PAIRED_MAX_VGPRS` (default 64) causes `lockstep::exact` to skip
+/// pairing on a high-VGPR shader so `halves_local` can take over, `paired_fallback`
+/// still rescues the shader uncapped if `halves_local` fails to translate it.
+#[test]
+fn paired_fallback_rescues_high_vgpr_shader_when_cap_skips_exact() {
+    let words = whole_wave_value_read_after();
+    let mut n = native(&words, 128, 0);
+    n.vgprs = 96;
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).unwrap();
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &n).expect("io::raise");
+    let input = super::EmitInput { c: &c, native: &n, p: &p, st: &st, io: &io, res: &res };
+    let opts = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_local: true,
+        halves_shared_lds: true,
+        paired_waves: true,
+        ..Default::default()
+    };
+    assert!(
+        super::lockstep::exact(&input, opts).is_none(),
+        "96-VGPR shader should defer to halves_local under default 64-VGPR cap"
+    );
+    let rescued = super::lockstep::paired_fallback(&input, opts)
+        .expect("paired_fallback must translate >64-VGPR shader uncapped when emit_form fails");
+    assert!(!rescued.dxil.is_empty());
+}
+
 #[cfg(windows)]
 mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};

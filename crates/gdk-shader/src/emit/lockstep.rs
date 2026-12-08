@@ -160,7 +160,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
             return Some(shader);
         }
         if options.paired_waves {
-            return paired_exact(input, options, threads);
+            return paired_exact(input, options, threads, true);
         }
         return None;
     }
@@ -326,9 +326,39 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return walked;
     }
     if options.paired_waves {
-        return paired_exact(input, options, threads);
+        return paired_exact(input, options, threads, true);
     }
     None
+}
+
+/// Last-resort uncapped paired wave64 lowering called only when `emit_form`
+/// (with `halves_local`) failed to translate a high-VGPR compute shader that
+/// [`exact`] skipped due to `MACBOX_PAIRED_MAX_VGPRS`.
+pub(super) fn paired_fallback(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+    let native = input.native;
+    if !(options.paired_waves
+        && options.halves_local
+        && options.halves_whole_wave
+        && options.halves_walk
+        && options.halves_exchange
+        && options.host_wave32
+        && native.wave64
+        && native.stage == HwStage::Cs)
+    {
+        return None;
+    }
+    let max_vgprs = paired_max_vgprs();
+    if max_vgprs == 0 || native.vgprs <= max_vgprs {
+        return None;
+    }
+    let StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let threads: u32 = cs.threads.iter().product();
+    if threads <= 32 || threads > 1024 {
+        return None;
+    }
+    paired_exact(input, options, threads, false)
 }
 
 /// Whole-program lockstep lowering for a compute shader whose entire thread
@@ -694,15 +724,20 @@ fn paired_exact(
     input: &EmitInput<'_>,
     options: Options,
     threads: u32,
+    enforce_vgpr_cap: bool,
 ) -> Option<HostShader> {
     // Pairing two console lanes per SIMD32 thread doubles live VGPR pressure.
     // When `halves_local` is available as a fallback, skip pairing on very
     // high-VGPR shaders (> 64 VGPRs by default) so Apple Silicon never hits
     // catastrophic register-spill stalls (>100ms) while lightweight GI/lighting
-    // shaders still run with exact wave64 semantics.
-    let max_vgprs = paired_max_vgprs();
-    if max_vgprs > 0 && options.halves_local && input.native.vgprs > max_vgprs {
-        return None;
+    // shaders still run with exact wave64 semantics. If `halves_local` itself
+    // fails to translate the shader, `paired_fallback` retries with
+    // `enforce_vgpr_cap = false` so no shader is refused.
+    if enforce_vgpr_cap {
+        let max_vgprs = paired_max_vgprs();
+        if max_vgprs > 0 && options.halves_local && input.native.vgprs > max_vgprs {
+            return None;
+        }
     }
     let mut padded;
     let p = if !threads.is_multiple_of(64) && !input.p.thread_counts {

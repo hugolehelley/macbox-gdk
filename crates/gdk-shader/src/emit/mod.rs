@@ -1489,7 +1489,13 @@ fn emit_pruned(
             return Ok(exact);
         }
     }
-    emit_form(input, options, keep)
+    match emit_form(input, options, keep) {
+        Ok(shader) => Ok(shader),
+        Err(err) if keep.is_none() && options.paired_waves => {
+            lockstep::paired_fallback(input, options).ok_or(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// [`emit_pruned`] of the program as `input` has it.
