@@ -1611,43 +1611,48 @@ pub(crate) fn sub_target_bytes(bytes: u64) {
         .ok();
 }
 
-/// Computes the exact Metal `TextureArgs` for a private render/depth/UAV target
-/// (`base_mip = 0`, `more = 0`) so alias-pool packing matches `make()` identically.
-pub(crate) fn target_texture_args(desc: &ResourceDesc) -> Option<TextureArgs> {
+/// Whether a private target resource is safe to pack into an aliased
+/// `MTLHeapTypePlacement` heap on Apple Silicon: single-sample, non-depth/stencil,
+/// and `shader_writable` so `MTLTextureUsageShaderWrite` forces uncompressed
+/// tile layout with no hidden lossless RT / Hi-Z / MSAA compression metadata
+/// that Metal cannot discard on alias handoff.
+pub(crate) fn alias_pool_eligible(desc: &ResourceDesc) -> bool {
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
-        return None;
+        return false;
     }
     let samples = desc.sample_count.max(1);
-    let format = if raw_format == mtl::RGB9E5_FLOAT && samples == 1 { mtl::R32_UINT } else { raw_format };
+    if samples != 1 || desc.flags & DEPTH_FLAG != 0 {
+        return false;
+    }
+    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
+    if !target {
+        return false;
+    }
+    let format = if raw_format == mtl::RGB9E5_FLOAT { mtl::R32_UINT } else { raw_format };
+    !format::has_depth(format) && !format::has_stencil(format) && format::shader_writable(format)
+}
+
+/// Computes the exact Metal `TextureArgs` for an alias-pool-eligible private
+/// color/UAV target (`base_mip = 0`, `more = 0`, with `MTLTextureUsageShaderWrite`
+/// forced on so Apple Silicon never enables lossless compression metadata on
+/// aliased placement-heap textures).
+pub(crate) fn target_texture_args(desc: &ResourceDesc) -> Option<TextureArgs> {
+    if !alias_pool_eligible(desc) {
+        return None;
+    }
+    let raw_format = pixel(desc);
+    let format = if raw_format == mtl::RGB9E5_FLOAT { mtl::R32_UINT } else { raw_format };
     let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
     let kind = match desc.dimension {
         TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
         TEXTURE_1D => kind::TWO,
-        TEXTURE_2D if samples > 1 && layers > 1 => kind::TWO_MULTISAMPLE_ARRAY,
-        TEXTURE_2D if samples > 1 => kind::TWO_MULTISAMPLE,
         TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
         TEXTURE_2D => kind::TWO,
         TEXTURE_3D => kind::THREE,
         _ => return None,
     };
-    let rt_compress = rt_compress_on();
-    let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
-    if !target {
-        return None;
-    }
-    let upfront_write = if samples == 1
-        && ((!rt_compress && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
-        && format::shader_writable(format)
-    {
-        2
-    } else {
-        0
-    };
-    let mut usage = usage_for(desc) | upfront_write;
-    if !format::shader_writable(format) {
-        usage &= !2;
-    }
+    let usage = usage_for(desc) | 2;
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     Some(TextureArgs {
@@ -1658,7 +1663,7 @@ pub(crate) fn target_texture_args(desc: &ResourceDesc) -> Option<TextureArgs> {
         depth: u64::from(depth),
         layers: u64::from(layers),
         levels: u64::from(mips.max(1)),
-        samples: u64::from(samples),
+        samples: 1,
         usage,
         storage: 2,
         ..Default::default()
@@ -1773,7 +1778,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     let alloc_width = (desc.width >> base_mip).max(1);
     let alloc_height = (u64::from(desc.height.max(1)) >> base_mip).max(1);
     let alloc_levels = u64::from(mips.saturating_sub(base_mip).max(1));
-    let mut tex_args = TextureArgs {
+    let tex_args = TextureArgs {
         kind,
         format,
         width: alloc_width,
@@ -1788,17 +1793,24 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         ..Default::default()
     };
     let mut placement_heap = None;
-    let made = if target && base_mip == 0
-        && let Some((ph, offset)) = super::poolheap::place(memory, &tex_args)
-    {
-        tex_args.heap = ph.handle();
-        tex_args.heap_offset = offset;
-        if let Some(placed) = m.texture(tex_args) {
-            placement_heap = Some(ph);
-            placed
+    let made = if target && base_mip == 0 && alias_pool_eligible(desc) {
+        // Force `MTLTextureUsageShaderWrite` on placement-heap aliased textures
+        // so Apple Silicon never enables hidden lossless RT compression metadata
+        // that cannot be discarded on alias handoff; standalone fallbacks keep
+        // the original `tex_args` (`MACBOX_METAL_RT_COMPRESS` preserved).
+        let mut alias_args = tex_args;
+        alias_args.usage |= 2;
+        if let Some((ph, offset)) = super::poolheap::place(memory, &alias_args) {
+            alias_args.heap = ph.handle();
+            alias_args.heap_offset = offset;
+            if let Some(placed) = m.texture(alias_args) {
+                usage = alias_args.usage;
+                placement_heap = Some(ph);
+                placed
+            } else {
+                m.texture(tex_args)?
+            }
         } else {
-            tex_args.heap = 0;
-            tex_args.heap_offset = 0;
             m.texture(tex_args)?
         }
     } else {

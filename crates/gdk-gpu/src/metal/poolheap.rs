@@ -336,7 +336,10 @@ fn lay_out(
     }
 
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // Map each 64 KiB physical page to `(member_idx, byte_lo, byte_hi)` within
+    // that page so two live targets packed at disjoint sub-page offsets inside
+    // one 64 KiB physical page are never falsely marked as aliased.
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
 
     for (&address, mem) in members.range(range.0..range.1) {
         let Some(args) = super::texture::target_texture_args(&mem.desc) else {
@@ -345,15 +348,19 @@ fn lay_out(
         let first = pages.partition_point(|p| p.0 < (address & !(PAGE - 1)));
         let idx = ones.len();
         let mut any_page = false;
-        for &(_, phys) in pages[first..].iter().take_while(|p| p.0 < mem.end) {
-            by_page.entry(phys).or_default().push(idx);
-            any_page = true;
+        for &(va, phys) in pages[first..].iter().take_while(|p| p.0 < mem.end) {
+            let lo = address.saturating_sub(va).min(PAGE);
+            let hi = mem.end.saturating_sub(va).min(PAGE);
+            if lo < hi {
+                by_page.entry(phys).or_default().push((idx, lo, hi));
+                any_page = true;
+            }
         }
         if !any_page {
             continue;
         }
         let Some((size, align)) = m.texture_size_align(&args) else {
-            by_page.values_mut().for_each(|v| v.retain(|&i| i != idx));
+            by_page.values_mut().for_each(|v| v.retain(|&(i, _, _)| i != idx));
             continue;
         };
         ones.push(One {
@@ -368,21 +375,7 @@ fn lay_out(
         return LayOut::Skip;
     }
 
-    let mut shares = vec![vec![false; ones.len()]; ones.len()];
-    let mut shared_pages = 0usize;
-    for group in by_page.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        shared_pages += 1;
-        for &i in group {
-            for &j in group {
-                if i != j {
-                    shares[i][j] = true;
-                }
-            }
-        }
-    }
+    let (shares, shared_pages) = byte_overlap_matrix(ones.len(), &by_page);
     if shared_pages == 0 {
         return LayOut::Skip;
     }
@@ -431,9 +424,65 @@ fn lay_out(
     })
 }
 
+/// Builds the symmetric byte-overlap matrix across physical pages: two members
+/// share physical memory only if they overlap in actual byte offset `[lo, hi)`
+/// inside at least one shared 64 KiB physical page.
+fn byte_overlap_matrix(
+    n: usize,
+    by_page: &HashMap<[usize; 2], Vec<(usize, usize, usize)>>,
+) -> (Vec<Vec<bool>>, usize) {
+    let mut shares = vec![vec![false; n]; n];
+    let mut shared_pages = 0usize;
+    for group in by_page.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut page_shared = false;
+        for a in 0..group.len() {
+            let (i, lo_i, hi_i) = group[a];
+            for &(j, lo_j, hi_j) in &group[a + 1..] {
+                if i != j && lo_i < hi_j && lo_j < hi_i {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                    page_shared = true;
+                }
+            }
+        }
+        if page_shared {
+            shared_pages += 1;
+        }
+    }
+    (shares, shared_pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_subpage_disjoint_targets_do_not_overlap() {
+        // Targets 0 ([0..32K)) and 1 ([32K..64K)) live inside the SAME 64 KiB
+        // physical page without sharing any byte; target 2 ([0..32K)) truly
+        // aliases target 0 (but not target 1).
+        let mut by_page = HashMap::new();
+        by_page.insert([1, 0], vec![(0, 0, 32 << 10), (1, 32 << 10, 64 << 10), (2, 0, 32 << 10)]);
+        let (shares, shared_pages) = byte_overlap_matrix(3, &by_page);
+        assert_eq!(shared_pages, 1);
+        assert!(!shares[0][1] && !shares[1][0], "disjoint sub-page targets must not alias");
+        assert!(!shares[1][2] && !shares[2][1], "disjoint sub-page targets must not alias");
+        assert!(shares[0][2] && shares[2][0], "overlapping sub-page targets alias");
+
+        let items = [
+            (64 << 10, 64 << 10, 0x1000),
+            (64 << 10, 64 << 10, 0x2000),
+            (64 << 10, 64 << 10, 0x3000),
+        ];
+        let (offsets, total) = pack_aliased_members(&items, &shares);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[2], 0, "true alias shares offset 0");
+        assert_eq!(offsets[1], 64 << 10, "disjoint sub-page target must not overlap");
+        assert_eq!(total, 128 << 10);
+    }
 
     #[test]
     fn pack_aliased_members_overlaps_only_page_sharing_targets() {

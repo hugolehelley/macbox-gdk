@@ -3315,11 +3315,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
             TEXTURE_GROUP => {
                 const LAYOUT_UNDEFINED: u32 = 0xffff_ffff;
+                const BARRIER_FLAG_DISCARD: u32 = 1;
                 // SAFETY: `g.count` 64-byte `D3D12_TEXTURE_BARRIER` entries.
                 let tbs = unsafe { std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize) };
                 for tb in tbs {
                     let alias_handoff = crate::metal::poolheap::enabled()
-                        && (tb.layout_before == LAYOUT_UNDEFINED || tb.layout_after == LAYOUT_UNDEFINED);
+                        && (tb.layout_before == LAYOUT_UNDEFINED
+                            || tb.layout_after == LAYOUT_UNDEFINED
+                            || tb.flags & BARRIER_FLAG_DISCARD != 0);
                     if alias_handoff {
                         global_barrier = true;
                         needs_compute_barrier = true;
