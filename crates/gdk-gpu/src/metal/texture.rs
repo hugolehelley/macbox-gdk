@@ -1469,12 +1469,17 @@ fn max_tex_dim() -> u64 {
     })
 }
 
-fn cap_mip_with_limit(cap: u64, width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
+fn cap_mip_with_limit(cap: u64, width: u64, height: u64, mips: u32, format: u64) -> u32 {
     // Leave low-mip UI / loading-screen art (mips <= 4) crisp while capping
-    // full mipmapped streamed world textures. When the cap is at least 256 px,
-    // also keep small <= 512x512 atlases (UI/HUD/icon sheets) at mip 0 so they
-    // stay sharp without lifting 1024-4096 px world textures above the cap.
-    if cap == 0 || !compressed || mips <= 4 || (cap >= 256 && width <= 512 && height <= 512) {
+    // full mipmapped streamed world textures. Under a >= 256 px cap, also keep
+    // <= 512x512 UI/HUD/icon atlases (low-mip chains or full-RGBA BC2/BC3/BC7)
+    // at mip 0 while still capping full-mip world material maps (BC1 diffuse,
+    // BC4 masks, BC5 normals, BC6H HDR) and >= 1024 px textures so wired texture
+    // memory stays comfortably below 24 GiB host pressure thresholds.
+    if cap == 0 || !format::compressed(format) || mips <= 4 {
+        return 0;
+    }
+    if cap >= 256 && width <= 512 && height <= 512 && (mips <= 6 || format::ui_compressed(format)) {
         return 0;
     }
     let mut mip = 0u32;
@@ -1488,15 +1493,15 @@ fn cap_mip_with_limit(cap: u64, width: u64, height: u64, mips: u32, compressed: 
     mip
 }
 
-fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
-    cap_mip_with_limit(max_tex_dim(), width, height, mips, compressed)
+fn cap_mip_for_dims(width: u64, height: u64, mips: u32, format: u64) -> u32 {
+    cap_mip_with_limit(max_tex_dim(), width, height, mips, format)
 }
 
 fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     if t.base_mip == 0 {
         return false;
     }
-    let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, format::compressed(t.format));
+    let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, t.format);
     if req_min_mip < t.srv_base_mip && req_min_mip.max(cap_mip) < t.base_mip {
         return true;
     }
@@ -1757,7 +1762,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     {
         let wrapped_first = first_wrapped_mip(memory, &spans, slices, mips);
         let srv_clamped = min_mip.min(mips.saturating_sub(1));
-        let cap_mip = cap_mip_for_dims(desc.width, u64::from(desc.height.max(1)), mips, format::compressed(format));
+        let cap_mip = cap_mip_for_dims(desc.width, u64::from(desc.height.max(1)), mips, format);
         (wrapped_first.max(srv_clamped).max(cap_mip).min(mips.saturating_sub(1)), srv_clamped)
     } else {
         (0, 0)
@@ -3282,17 +3287,24 @@ mod tests {
 
     #[test]
     fn cap_mip_preserves_small_ui_textures_while_capping_large_world_textures() {
-        // Under a 256px cap, <= 512x512 compressed atlases remain at mip 0 while
-        // large streamed textures (>= 1024px) still cap down to 256px.
-        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, true), 0);
-        assert_eq!(cap_mip_with_limit(256, 512, 256, 10, true), 0);
-        assert_eq!(cap_mip_with_limit(256, 1024, 1024, 11, true), 2);
-        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, true), 3);
-        assert_eq!(cap_mip_with_limit(256, 4096, 2048, 13, true), 4);
+        use format::mtl;
+        // Under a 256px cap, <= 512x512 BC7/BC3/BC2 UI atlases and low-mip
+        // textures remain at mip 0, while full-mip 512x512 BC1/BC4/BC5/BC6H
+        // world material maps and all >= 1024px textures cap down to 256px.
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC7_RGBA_UNORM), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 256, 10, mtl::BC3_RGBA_SRGB), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 6, mtl::BC1_RGBA), 0);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC5_RG_UNORM), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC4_R_UNORM), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC1_RGBA), 1);
+        assert_eq!(cap_mip_with_limit(256, 512, 512, 10, mtl::BC6H_RGB_UFLOAT), 1);
+        assert_eq!(cap_mip_with_limit(256, 1024, 1024, 11, mtl::BC7_RGBA_UNORM), 2);
+        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, mtl::BC7_RGBA_UNORM), 3);
+        assert_eq!(cap_mip_with_limit(256, 4096, 2048, 13, mtl::BC1_RGBA), 4);
         // Low-RAM 128px cap still caps 512x512 textures to 128x128.
-        assert_eq!(cap_mip_with_limit(128, 512, 512, 10, true), 2);
+        assert_eq!(cap_mip_with_limit(128, 512, 512, 10, mtl::BC7_RGBA_UNORM), 2);
         // Low-mip UI art and uncompressed textures stay uncapped.
-        assert_eq!(cap_mip_with_limit(128, 1024, 1024, 4, true), 0);
-        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, false), 0);
+        assert_eq!(cap_mip_with_limit(128, 1024, 1024, 4, mtl::BC7_RGBA_UNORM), 0);
+        assert_eq!(cap_mip_with_limit(256, 2048, 2048, 12, mtl::RGBA8_UNORM), 0);
     }
 }
