@@ -1764,18 +1764,23 @@ fn drain_deferred_ids() {
     }
 }
 
+const REAP_TEXTURES: u8 = 1 << 0;
+const REAP_SPANS: u8 = 1 << 1;
+const REAP_TYPED: u8 = 1 << 2;
+const REAP_BURIED_PINS: u8 = 1 << 3;
+
 /// Background maintenance worker (`macbox metal reap`) that runs periodic
 /// texture/span/typed-view eviction off `macbox metal submit` so GPU command
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
 struct ReapRequest {
     frame: u64,
-    need_bg: bool,
+    pending_bg: u8,
     presents: Vec<(u64, u64)>,
 }
 
 static REAP_WORKER_STATE: Mutex<ReapRequest> = Mutex::new(ReapRequest {
     frame: 0,
-    need_bg: false,
+    pending_bg: 0,
     presents: Vec::new(),
 });
 static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -1785,13 +1790,13 @@ fn start_reap_worker() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
             loop {
-                let (frame, need_bg, pending_presents) = {
+                let (frame, pending_bg, pending_presents) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if g.need_bg || !g.presents.is_empty() {
+                        if g.pending_bg != 0 || !g.presents.is_empty() {
                             let f = g.frame;
-                            let bg = g.need_bg;
-                            g.need_bg = false;
+                            let bg = g.pending_bg;
+                            g.pending_bg = 0;
                             let p = std::mem::take(&mut g.presents);
                             break (f, bg, p);
                         }
@@ -1858,21 +1863,19 @@ fn start_reap_worker() {
                         }
                     }
                 }
-                if !need_bg || frame == 0 {
+                if pending_bg == 0 || frame == 0 {
                     continue;
                 }
-                let phase = frame % 30;
-                let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && phase == 15) {
+                if pending_bg & REAP_TEXTURES != 0 {
                     super::texture::evict_unused(frame);
                 }
-                if phase == 10 || (pressure && phase == 25) {
+                if pending_bg & REAP_SPANS != 0 {
                     evict_cold_spans(frame);
                 }
-                if phase == 20 {
+                if pending_bg & REAP_TYPED != 0 {
                     crate::descriptor::metal::evict_unused_typed(frame);
                 }
-                if frame.is_multiple_of(4) && has_buried_pins() {
+                if pending_bg & REAP_BURIED_PINS != 0 && has_buried_pins() {
                     crate::list::metal::release_buried_segment_pins();
                 }
             }
@@ -1888,21 +1891,28 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         return;
     }
     start_reap_worker();
-    let need_bg = if frame > 0 {
+    let mut bg = 0u8;
+    if frame > 0 {
         let phase = frame % 30;
-        phase == 0
-            || phase == 10
-            || phase == 20
-            || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
-    } else {
-        false
-    };
+        let pressure = super::texture::under_memory_pressure();
+        if phase == 0 || (pressure && phase == 15) {
+            bg |= REAP_TEXTURES;
+        }
+        if phase == 10 || (pressure && phase == 25) {
+            bg |= REAP_SPANS;
+        }
+        if phase == 20 {
+            bg |= REAP_TYPED;
+        }
+        if frame.is_multiple_of(4) && has_buried_pins() {
+            bg |= REAP_BURIED_PINS;
+        }
+    }
     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if frame > g.frame {
         g.frame = frame;
     }
-    g.need_bg |= need_bg;
+    g.pending_bg |= bg;
     g.presents.push((frame, last_serial));
     REAP_WORKER_CV.notify_one();
 }

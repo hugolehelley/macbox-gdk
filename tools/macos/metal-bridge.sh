@@ -6966,14 +6966,22 @@ static void heap_pool_usage(u64 used[3], u64 size[3])
 
 static void prune_empty_tex_heaps(void)
 {
+    NSUInteger keep = 2;
+    if (device) {
+        u64 ws = (u64)device.recommendedMaxWorkingSetSize;
+        u64 alloc = (u64)device.currentAllocatedSize;
+        // Above ~70% of working set (~12.4 GiB on 17.76 GiB hosts), return
+        // empty heaps immediately instead of retaining 2 idle heaps per pool.
+        if (ws > 0 && alloc >= (ws * 70) / 100) keep = 0;
+    }
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 2, &res_th_cnt, &res_th_bytes);
-    prune_heap_pool_locked(tex_heaps_small, 2, &res_th_cnt, &res_th_bytes);
-    prune_heap_pool_locked(rt_heaps, 2, &res_rh_cnt, &res_rh_bytes);
-    prune_heap_pool_locked(rt_heaps_small, 2, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(tex_heaps, keep, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(tex_heaps_small, keep, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(rt_heaps, keep, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(rt_heaps_small, keep, &res_rh_cnt, &res_rh_bytes);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, 2, &res_bh_cnt, &res_bh_bytes);
+    prune_heap_pool_locked(buf_heaps, keep, &res_bh_cnt, &res_bh_bytes);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
