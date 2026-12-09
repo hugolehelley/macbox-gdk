@@ -850,6 +850,11 @@ pub struct Options {
     /// ignores reduction (`lower::Mac::min_gather`). Set per program by the
     /// caller; the shader cache keys on it.
     pub min_gather_samples: bool,
+    /// Gathers lowered to four texel loads read 0 for a texel outside the
+    /// level, as D3D12 defines, instead of Metal's undefined value
+    /// (`lower::Mac::load_bounds`). Off by default; the shader cache keys
+    /// on it.
+    pub image_load_bounds: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -1615,6 +1620,7 @@ fn emit_form_with(
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
             min_gather: options.min_gather_samples,
+            load_bounds: options.image_load_bounds,
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,

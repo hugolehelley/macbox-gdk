@@ -458,6 +458,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And gathers whose texels outside the level read 0
+    // (`MACBOX_IMAGE_LOAD_BOUNDS=1`); off, nothing.
+    let key = if options.image_load_bounds {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"image load bounds");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the minimum gathers of the programs `MACBOX_MIN_GATHER` names.
     let key = if options.min_gather_samples {
         let mut h = blake3::Hasher::new();
@@ -700,6 +710,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
         min_gather_samples: false,
+        image_load_bounds: image_load_bounds(),
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -729,6 +740,20 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         paired_waves: crate::mac_switches::paired_waves(),
     }
+}
+
+/// Whether gathers lowered to texel loads read 0 outside the level, as
+/// D3D12 defines: `MACBOX_IMAGE_LOAD_BOUNDS=1`. Off by default, so gathers
+/// translate as they did before the option existed.
+fn image_load_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_IMAGE_LOAD_BOUNDS").as_deref() == Ok("1");
+        if on {
+            tracing::info!("MACBOX_IMAGE_LOAD_BOUNDS=1: gathered texels outside the level read 0");
+        }
+        on
+    })
 }
 
 /// Whether `container`'s single-channel point samples are read as minimum
@@ -1308,6 +1333,20 @@ mod tests {
         let on = gdk_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    /// `MACBOX_IMAGE_LOAD_BOUNDS` and the minimum gathers change the
+    /// translation, so the cache keys on each; off, the key is the one
+    /// without them.
+    #[test]
+    fn the_cache_keys_on_load_bounds_and_min_gathers() {
+        let off = gdk_shader::emit::Options::default();
+        let bounds = gdk_shader::emit::Options { image_load_bounds: true, ..off };
+        let gather = gdk_shader::emit::Options { min_gather_samples: true, ..off };
+        assert_ne!(translation_build(off), translation_build(bounds));
+        assert_ne!(translation_build(off), translation_build(gather));
+        assert_ne!(translation_build(bounds), translation_build(gather));
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { image_load_bounds: false, ..off }));
     }
 
     /// `MACBOX_DESCRIPTOR_AS_DATA` changes the translation, so the cache

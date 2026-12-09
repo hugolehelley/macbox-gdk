@@ -10701,12 +10701,11 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
-        // The level's size: a texel outside reads 0 (the border), and is
-        // not loaded: D3D12 gives 0 for a load outside, but Metal leaves it
-        // undefined, so the footprint of a box at a screen edge read
-        // whatever lay past the level (occlusion culling that changed from
-        // frame to frame at the edges).
-        let bounds = true;
+        // With `Mac::load_bounds`, a texel outside the level reads 0 (the
+        // border) and is not loaded: D3D12 gives 0 for a load outside, but
+        // Metal leaves it undefined, so the footprint of a box at a screen
+        // edge could read whatever lay past the level.
+        let bounds = self.x.mac.load_bounds;
         let size = [self.s.m.extract(c, d, 0), self.s.m.extract(c, d, 1)];
         for (k, (x, y)) in [
             (first[0], next[1]),

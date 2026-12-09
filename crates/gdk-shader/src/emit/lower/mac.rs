@@ -167,6 +167,8 @@ pub(crate) struct Mac {
     pub uav_level0: bool,
     /// `emit::Options::min_gather_samples`.
     pub min_gather: bool,
+    /// `emit::Options::image_load_bounds`.
+    pub load_bounds: bool,
     /// With [`Mac::exchange`]: a half's answer is also handed over in a
     /// block that a thread group runs together, under branches every
     /// thread of the group takes the same way ([`super::together`]). Set
