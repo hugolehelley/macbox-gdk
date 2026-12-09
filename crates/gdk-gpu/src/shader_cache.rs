@@ -458,6 +458,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the minimum gathers of the programs `MACBOX_MIN_GATHER` names.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`MACBOX_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -690,6 +699,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -721,6 +731,39 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
     }
 }
 
+/// Whether `container`'s single-channel point samples are read as minimum
+/// gathers (`Options::min_gather_samples`): `MACBOX_MIN_GATHER=<shader hash
+/// prefixes>`, comma-separated; unset or empty, no program is.
+///
+/// A depth pyramid build that point-samples a fixed grid of taps per texel
+/// covers the texel's footprint only when the source is an exact multiple
+/// of the pyramid; at other sizes a texel can miss a column and a row of
+/// the pixels it covers and hold a nearer depth than they do, so occlusion
+/// culls change with camera jitter. Each tap read as the minimum of the
+/// 2x2 texels around it makes the taps cover the whole footprint (and a
+/// few texels beyond, which only keeps more objects). A minimum-reduction
+/// sampler would do the same where the host honours the reduction.
+fn min_gather_for(container: &[u8]) -> bool {
+    static RULE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let prefixes = RULE.get_or_init(|| {
+        let v = std::env::var("MACBOX_MIN_GATHER").unwrap_or_default();
+        let list: Vec<String> = v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(programs = ?list, "MACBOX_MIN_GATHER: these programs' point samples read as minimum gathers");
+        }
+        list
+    });
+    if prefixes.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex();
+    prefixes.iter().any(|p| hash.starts_with(p.as_str()))
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -738,6 +781,10 @@ pub(crate) fn host_shader_with(
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // Selective host FP16 allowlist/denylist (`MACBOX_F16_HOST` / `MACBOX_F16_HOST_DENY`).
     options.f16_host = crate::mac_switches::f16_host_for(container);
+    options.min_gather_samples = min_gather_for(container);
+    if options.min_gather_samples {
+        tracing::info!("point samples read as minimum gathers (MACBOX_MIN_GATHER)");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
