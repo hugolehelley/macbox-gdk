@@ -10686,6 +10686,13 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
+        // The level's size: a texel outside reads 0 (the border), and is
+        // not loaded: D3D12 gives 0 for a load outside, but Metal leaves it
+        // undefined, so the footprint of a box at a screen edge read
+        // whatever lay past the level (occlusion culling that changed from
+        // frame to frame at the edges).
+        let bounds = true;
+        let size = [self.s.m.extract(c, d, 0), self.s.m.extract(c, d, 1)];
         for (k, (x, y)) in [
             (first[0], next[1]),
             (next[0], next[1]),
@@ -10695,6 +10702,15 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            let (x, y, inside) = if bounds {
+                // Unsigned compare: negative coordinates are outside too.
+                let ix = self.s.m.cmp(c, pred::IULT, x, size[0]);
+                let iy = self.s.m.cmp(c, pred::IULT, y, size[1]);
+                let inside = self.s.m.bin(c, Bin::And, ix, iy);
+                (self.s.m.select(c, inside, x, zero), self.s.m.select(c, inside, y, zero), Some(inside))
+            } else {
+                (x, y, None)
+            };
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10706,6 +10722,10 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = match inside {
+                Some(inside) => self.s.m.select(c, inside, v, zero),
+                None => v,
+            };
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())
