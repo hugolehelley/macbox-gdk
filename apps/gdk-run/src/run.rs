@@ -294,6 +294,15 @@ pub fn run(
     if let Some(line) = gdk_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    // Button prompts in another style than the title's Xbox pictures
+    // (`MACBOX_PROMPTS`, gdk_hle::prompts).
+    {
+        let info = image.info();
+        let sections = info.sections.iter().map(|s| (s.rva, s.virtual_size, s.characteristics)).collect();
+        // SAFETY: imports are bound and no title thread runs yet.
+        let line = unsafe { gdk_hle::prompts::place(image.base(), info.size_of_image, info.timestamp, sections) };
+        println!("prompts        {line}");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

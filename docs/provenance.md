@@ -4,6 +4,8 @@
 |---|---|
 | XMA decoder and tables | Adapted from FFmpeg's `libavcodec/wmaprodec.c` and `wmaprodata.h` under LGPL-2.1-or-later. The Rust files identify the upstream copyright holders and their GPL licensing choice. |
 | Texture layout | AMD addrlib, distributed with Mesa. The MIT notice accompanies `crates/gdk-formats/src/texture.rs`. |
+| GameInput controller labels | Rust ABI fields and label values follow Microsoft's public [GameInput v0 declarations](https://github.com/microsoftconnect/GameInput/blob/main/include/v0/GameInput.h). |
+| Gamepad button prompts | `crates/gdk-hle/src/prompts.rs` and `crates/gdk-hle/src/prompts/` are ported from [larp](https://github.com/larpcity/larp) under GPL-3.0-or-later; `prompts/font.rs` follows larp's port of Darner (`tyr0nsur/Darner`, GPL-3.0-or-later). Each file names its source in its first line. |
 | GFX10 opcode names | Generated from Mesa's `aco_opcodes.py` at tag `mesa-22.3.0`. The Valve copyright and permission notice accompany `crates/gdk-shader/src/gfx10/opcodes.rs`. |
 | Wine patches | The patches in `tools/macos/patches` declare [LGPL-2.1](licenses/LGPL-2.1.txt)-or-later. The view-tree patch identifies related upstream work. Its exact backport history and the original author of the host-mapping patch still need confirmation. The directory restart and CoreAudio timer patches target the public CrossOver 26.3.0 Wine source and are verified with authored x86-64 Windows probes. |
 | Inherited loader, runtime and shader code | Source comments preserve known contributor credits and upstream revisions. The initial import does not identify an authoritative source and license grant for every file. |
