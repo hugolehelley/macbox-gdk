@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7315,7 +7315,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id, reduction; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -7339,6 +7339,10 @@ static NTSTATUS make_sampler(void *p)
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
+        // Min/max filtering (depth pyramids); macOS 26 and later.
+        if (a->reduction) {
+            if (@available(macOS 26.0, *)) d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+        }
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;
         a->resource_id = s.gpuResourceID._impl;
