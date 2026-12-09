@@ -698,6 +698,8 @@ impl Metal {
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            // mac: `bvh=[...]` only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`).
+            let bvh = crate::bvh_address::window_text();
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -724,6 +726,7 @@ impl Metal {
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 rt_as = ?bvh_builder::stats(),
+                bvh = bvh.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {

@@ -69,6 +69,9 @@ mod copystat;
 mod depth_touch;
 pub mod descriptor;
 pub mod device;
+// mac: `MACBOX_BVH_ADDRESS` (default off): the ray-tracing structure's
+// address on Metal; its counters.
+mod bvh_address;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
