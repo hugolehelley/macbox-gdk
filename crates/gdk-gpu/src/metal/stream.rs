@@ -79,6 +79,9 @@ pub(crate) enum Kind {
     /// Blit-copy `(tex, level, slice)` into a private snapshot texture for
     /// emulated `DepthBoundsTestEnable` fragment reads (must run outside a pass).
     DepthBoundsSnap = 33,
+    /// The command buffer is committed here; with 1, the encoding thread
+    /// waits until the GPU has run it ([`Stream::drain`]).
+    Drain = 42,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -698,6 +701,11 @@ impl Stream {
     /// texture for the current render pass's depth-only bounds-tested draws.
     pub(crate) fn depth_bounds(&mut self, min: f32, max: f32) {
         self.push(Kind::DepthBounds, &[u64::from(min.to_bits()), u64::from(max.to_bits())]);
+    }
+
+    /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).

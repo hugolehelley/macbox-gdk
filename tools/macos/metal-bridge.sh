@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3784,6 +3784,7 @@ enum {
     K_DEPTH_BOUNDS = 32, // min_bits, max_bits (binds fragment bytes[0] + depth snapshot texture[0])
     K_DEPTH_BOUNDS_SNAP = 33, // src depth tex, lvl | slc<<16 (blits depth snapshot outside pass)
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DRAIN = 42,    // commit the command buffer here; 1: and wait until the GPU has run it
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -6690,6 +6691,13 @@ static NTSTATUS submit(void *p)
                                     atIndex:6 + rslot];
                     rect_expanded_next = 1;
                 }
+                break;
+            }
+            case K_DRAIN: {
+                if (len != 2) { ok = 0; break; }
+                id<MTLCommandBuffer> drain_prev = commands;
+                FLUSH_PRE_MFX();
+                if (o[0] && drain_prev != commands) [drain_prev waitUntilCompleted];
                 break;
             }
             case K_RESOLVE: {

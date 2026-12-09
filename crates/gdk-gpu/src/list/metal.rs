@@ -3967,6 +3967,9 @@ impl Recording {
                 n_ind = 2;
             }
             let hflags = self.prepare_compute_dispatch(p, &ind_bufs[..n_ind]);
+            if let Some(wait) = drain_before(self.pipeline as This) {
+                self.current.stream.drain(wait);
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
@@ -5232,4 +5235,26 @@ mod tests {
         assert!(pins.had_miss, "released segment must force re-resolution");
         assert!(!memory::segment_valid(&pins, 1, 0));
     }
+}
+
+/// Whether the command buffer is committed before the indirect dispatch of `pipeline`, and whether the
+/// encoding thread then waits for the GPU: `MACBOX_DRAIN_BEFORE=<hash prefixes>[:cut]`. The group count of
+/// such a dispatch is filled in by GPU passes recorded just before it; in the same command buffer the
+/// dispatch ran with a stale count (measured on a meshlet cull whose draws then got no geometry). Unset
+/// or empty (the default), no dispatch is drained.
+fn drain_before(pipeline: This) -> Option<bool> {
+    static RULE: std::sync::OnceLock<(Vec<String>, bool)> = std::sync::OnceLock::new();
+    let (hashes, wait) = RULE.get_or_init(|| {
+        let v = std::env::var("MACBOX_DRAIN_BEFORE").unwrap_or_default();
+        let (list, mode) = v.split_once(':').unwrap_or((v.as_str(), ""));
+        let hashes: Vec<String> = list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
+        if !hashes.is_empty() {
+            tracing::info!(programs = ?hashes, wait = mode != "cut", "MACBOX_DRAIN_BEFORE: the command buffer is committed before these programs' indirect dispatches");
+        }
+        (hashes, mode != "cut")
+    });
+    if hashes.is_empty() {
+        return None;
+    }
+    crate::pipeline::has_shader(pipeline, hashes).then_some(*wait)
 }

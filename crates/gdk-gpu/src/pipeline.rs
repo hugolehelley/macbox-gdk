@@ -908,6 +908,16 @@ fn skipped_shader<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&
         .map(|shader| shader.hash.as_str())
 }
 
+/// Whether one of `this`'s shaders has a logged hash starting with one of `prefixes`.
+#[cfg(windows)]
+pub(crate) fn has_shader(this: This, prefixes: &[String]) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .shaders
+            .iter()
+            .any(|shader| prefixes.iter().any(|p| shader.hash.starts_with(p.as_str())))
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && pipeline(this).host.skipped_shader.is_some()
